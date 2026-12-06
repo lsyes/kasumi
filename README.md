@@ -143,13 +143,14 @@ pages and baseline schemes for measurements; see
 
 ## Known limitations
 
-This prototype has no platform accessibility bridge, blurred shadows, linear
-light color pipeline, GPU damage tracking, web backend, callback queue or
-`view!` macro. Dialogs do not trap keyboard focus, transforms do not affect
-hit testing, clipping is rectangular, and the glyph/image atlas is a fixed
-2048×2048 texture. `State<T>` is single-threaded and each window has its own
-state store. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#known-limitations)
-for the complete list.
+This prototype has no platform accessibility bridge, GPU damage tracking, web
+backend, callback queue or `view!` macro. Shadows use a procedural falloff
+rather than a true Gaussian blur. Dialogs do not trap keyboard focus,
+transforms do not affect hit testing, clipping is rectangular, and the
+glyph/image atlas is a fixed 2048×2048 texture. `State<T>` is single-threaded
+and each window has its own state store. See
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#known-limitations) for the complete
+list.
 
 ## License
 

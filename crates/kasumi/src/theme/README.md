@@ -70,10 +70,11 @@ theme.motion.easing.emphasized; // cubic-bezier(0.2, 0, 0, 1)
 theme.state.hover;              // 0.08
 ```
 
-The paint layer has no shadow primitive yet, so elevated components use tonal
-surface containers instead of real shadows. `Card` maps to surface-container-low
+Elevated components combine tonal surface containers with a soft procedural
+shadow. `Card` maps to surface-container-low
 (elevated), surface-container-highest (filled) and surface + outline
-(outlined). Dialogs use surface-container-high with a 28 dp radius and a 32%
+(outlined). Dialogs use surface-container-high with a 28 dp radius, an
+elevation shadow and a 32%
 scrim. Buttons expose filled, tonal, outlined, text and elevated emphasis plus
 the legacy `primary`/`secondary`/`subtle` aliases. Menus, tooltips, text fields,
 checkboxes, radios, sliders, progress indicators and scrollbars all read the

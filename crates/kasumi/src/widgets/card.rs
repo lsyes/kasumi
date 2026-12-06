@@ -7,8 +7,7 @@ use crate::ui::{Ui, Widget};
 /// Visual treatment for a [`Card`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum CardVariant {
-    /// A raised surface. Kasumi approximates Material elevation with a tonal
-    /// container and a hairline border because the paint layer has no shadows.
+    /// A raised surface with tonal elevation and a soft shadow.
     #[default]
     Elevated,
     /// A filled container with no outline.
@@ -35,6 +34,8 @@ pub struct Card {
     pub background: Option<kasumi_core::Color>,
     /// Overrides the variant's outline.
     pub border: Option<(f32, kasumi_core::Color)>,
+    /// Overrides the variant's shadow.
+    pub shadow: Option<kasumi_core::Shadow>,
     pub clickable: bool,
 }
 
@@ -51,6 +52,7 @@ impl Default for Card {
             radius: None,
             background: None,
             border: None,
+            shadow: None,
             clickable: false,
         }
     }
@@ -139,6 +141,22 @@ impl Card {
         self
     }
 
+    /// Overrides the soft shadow selected by the variant.
+    pub fn shadow(mut self, color: kasumi_core::Color, blur: f32, offset_y: f32) -> Self {
+        self.shadow = Some(kasumi_core::Shadow::new(color, blur.max(0.0), offset_y));
+        self
+    }
+
+    /// Removes the variant's default shadow.
+    pub fn no_shadow(mut self) -> Self {
+        self.shadow = Some(kasumi_core::Shadow::new(
+            kasumi_core::Color::TRANSPARENT,
+            0.0,
+            0.0,
+        ));
+        self
+    }
+
     /// Makes the card a keyboard-focusable click target.
     pub fn clickable(mut self) -> Self {
         self.clickable = true;
@@ -146,22 +164,32 @@ impl Card {
     }
 
     pub(crate) fn style(&self, theme: &Theme) -> Style {
-        // Material 3 elevates cards with a tonal container and a shadow. The
-        // paint layer does not implement shadows yet, so elevated cards use
-        // surface-container-low and stay flat; filled cards use the highest
-        // container, and outlined cards use the plain surface plus an outline.
-        let (mut background, mut border, mut border_width) = match self.variant {
+        // Material 3 elevates cards with a tonal container and a shadow.
+        // Filled cards use the highest container, and outlined cards use the
+        // plain surface plus an outline.
+        let (mut background, mut border, mut border_width, shadow) = match self.variant {
             CardVariant::Elevated => (
                 theme.colors.surface_container_low,
                 kasumi_core::Color::TRANSPARENT,
                 0.0,
+                Some(kasumi_core::Shadow::new(
+                    theme.colors.shadow.with_alpha(0.16),
+                    theme.elevation.level1 * 2.0,
+                    theme.elevation.level1 * 0.5,
+                )),
             ),
             CardVariant::Filled => (
                 theme.colors.surface_container_highest,
                 kasumi_core::Color::TRANSPARENT,
                 0.0,
+                None,
             ),
-            CardVariant::Outlined => (theme.colors.surface, theme.colors.outline_variant, 1.0),
+            CardVariant::Outlined => (
+                theme.colors.surface,
+                theme.colors.outline_variant,
+                1.0,
+                None,
+            ),
         };
         if let Some(override_color) = self.background {
             background = override_color;
@@ -183,6 +211,7 @@ impl Card {
             border_color: border,
             border_width,
             radius: Corners::all(self.radius.unwrap_or(theme.shape.medium)),
+            shadow: self.shadow.or(shadow),
             focus_ring: theme.colors.primary,
             state_layer: if self.clickable {
                 theme.colors.primary

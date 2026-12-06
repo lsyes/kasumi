@@ -7,6 +7,7 @@ layout(location = 3) in vec4 a_radii;
 layout(location = 4) in vec4 a_uv;
 layout(location = 5) in vec4 a_clip;
 layout(location = 6) in vec4 a_meta;
+layout(location = 7) in vec4 a_shadow_color;
 
 uniform vec2 u_viewport;
 
@@ -19,6 +20,7 @@ flat out vec4 v_radii;
 out vec2 v_uv;
 flat out vec4 v_clip;
 flat out vec4 v_meta;
+flat out vec4 v_shadow_color;
 
 const vec2 CORNERS[4] = vec2[4](
     vec2(0.0, 0.0),
@@ -40,6 +42,7 @@ void main() {
     v_uv = a_uv.xy + corner * a_uv.zw;
     v_clip = a_clip;
     v_meta = a_meta;
+    v_shadow_color = a_shadow_color;
 
     vec2 ndc = position / u_viewport * vec2(2.0, -2.0) + vec2(-1.0, 1.0);
     gl_Position = vec4(ndc, 0.0, 1.0);

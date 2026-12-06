@@ -32,6 +32,9 @@ pub enum ScrollKind {
     /// A pixel delta, typically from a precision touchpad. The device already
     /// reports smooth motion, so it is applied immediately.
     Pixels,
+    /// A keyboard or programmatic scroll. It accumulates on the pending target
+    /// like a wheel so repeated presses do not discard distance.
+    Keyboard,
 }
 
 impl ScrollKind {
@@ -705,12 +708,11 @@ impl Tree {
         now: f64,
         kind: ScrollKind,
     ) -> Option<Id> {
-        // Scroll chaining stops at the nearest viewport that actually has
-        // content to scroll. Once that viewport is selected it consumes the
-        // event even at its edge, so a wheel gesture over a nested list never
-        // leaks into the page behind it. A nested viewport whose content fits
-        // is skipped, allowing the page to scroll through it.
-        let target = self.scrollable_chain(id, axis).find(|candidate| {
+        // The nearest viewport with overflow owns this axis even at its edge.
+        // That prevents a nested list at its end from scrolling the page
+        // behind it. Containers without overflow are transparent.
+        let chain: Vec<Id> = self.scrollable_chain(id, axis).collect();
+        let target = chain.into_iter().find(|candidate| {
             self.axis_range(*candidate, axis)
                 .is_some_and(|range| range > 0.5)
         })?;
@@ -718,8 +720,8 @@ impl Tree {
         node.scroll.clamp_to(node.rect.size);
 
         // Wheel notches accumulate on the pending destination so fast input
-        // does not lose distance. Pixel deltas are already smooth and apply
-        // from the rendered offset, cancelling an in-flight wheel animation.
+        // does not lose distance. Pixel deltas come from an already smooth
+        // device stream and apply from the rendered offset.
         let base = if kind.uses_current_offset() {
             node.scroll.offset
         } else {
@@ -736,12 +738,9 @@ impl Tree {
                 (base.y + delta).clamp(0.0, range.y),
             ),
         };
-
         if destination != base {
             node.scroll.scroll_to(now, destination, kind.smooth());
         }
-        // Returning the captured viewport marks the event as consumed even
-        // when it was already at the edge.
         Some(node.id)
     }
 
@@ -776,25 +775,12 @@ impl Tree {
     /// Adds a scroll delta to a specific container. Only axes enabled by its
     /// style are changed.
     pub fn scroll_by(&mut self, id: Id, delta: Vec2, now: f64) -> bool {
-        let Some(node) = self.node_by_id_mut(id) else {
+        let Some(node) = self.node_by_id(id) else {
             return false;
         };
-        node.scroll.clamp_to(node.rect.size);
-        let before = node.scroll.target;
-        let range = node.scroll.scroll_range(node.rect.size);
-        let mut target = node.scroll.target;
-        if node.style.scroll_x && delta.x.abs() > f32::EPSILON {
-            target.x = (target.x + delta.x).clamp(0.0, range.x);
-        }
-        if node.style.scroll_y && delta.y.abs() > f32::EPSILON {
-            target.y = (target.y + delta.y).clamp(0.0, range.y);
-        }
-        if target != before {
-            node.scroll.scroll_to(now, target, true);
-            true
-        } else {
-            false
-        }
+        let point = node.rect.center();
+        self.scroll_by_at_with_kind(point, delta, now, ScrollKind::Keyboard)
+            .is_some()
     }
 
     /// Updates a scroll container directly from non-wheel input, such as
@@ -1270,8 +1256,8 @@ mod tests {
             0.0
         );
 
-        // The inner viewport is now at its end. The event must be consumed by
-        // it instead of leaking into the page behind it.
+        // The inner viewport is now at its end. It still owns the gesture so
+        // scrolling a nested list cannot move the surrounding page.
         tree.scroll_by_at(point, Vec2::new(0.0, 300.0), 0.2);
         assert_eq!(
             tree.node_by_id(Id::from_raw(2)).unwrap().scroll.target.y,

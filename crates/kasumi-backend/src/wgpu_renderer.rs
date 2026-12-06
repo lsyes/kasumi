@@ -19,9 +19,10 @@ use crate::atlas_shelf::{
     ATLAS_SIZE, AtlasEntry, AtlasRegion, GlyphKey, ShelfAllocator, Subpixel, expand_mask,
 };
 
-const ATTRIBUTES: usize = 7;
+const ATTRIBUTES: usize = 8;
 const FLOATS_PER_INSTANCE: usize = ATTRIBUTES * 4;
 const MIN_INSTANCE_BYTES: u64 = (FLOATS_PER_INSTANCE * size_of::<f32>() * 64) as u64;
+const MSAA_SAMPLES: u32 = 4;
 
 /// Images live in their own textures instead of the glyph atlas: a decoded
 /// photo or a rendered PDF page is far too large for the 2048px atlas, and
@@ -39,6 +40,7 @@ struct Instance {
     uv: [f32; 4],
     clip: [f32; 4],
     meta: [f32; 4],
+    shadow_color: [f32; 4],
 }
 
 struct WgpuAtlas {
@@ -61,7 +63,7 @@ impl WgpuAtlas {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
@@ -189,6 +191,7 @@ pub struct WgpuBackend {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     pipeline: wgpu::RenderPipeline,
+    msaa_pipeline: wgpu::RenderPipeline,
     image_bind_group_layout: wgpu::BindGroupLayout,
     glyph_bind_group: wgpu::BindGroup,
     uniforms: wgpu::Buffer,
@@ -203,6 +206,9 @@ pub struct WgpuBackend {
     warned_large_image: bool,
     reconfigure_after_present: bool,
     pending_submissions: VecDeque<wgpu::SubmissionIndex>,
+    msaa_texture: Option<wgpu::Texture>,
+    msaa_view: Option<wgpu::TextureView>,
+    samples: u32,
 }
 
 impl WgpuBackend {
@@ -246,9 +252,10 @@ impl WgpuBackend {
                 .map_err(|error| anyhow!("failed to create the window: {error}"))?,
         );
 
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(
-            Box::new(event_loop.owned_display_handle()),
-        ));
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle_from_env(
+                Box::new(event_loop.owned_display_handle()),
+            ));
         let surface = instance
             .create_surface(Arc::clone(&window))
             .map_err(|error| anyhow!("failed to create the wgpu surface: {error}"))?;
@@ -286,6 +293,10 @@ impl WgpuBackend {
             options.vsync,
         )?;
         let format = config.format;
+        let supports_msaa = adapter
+            .get_texture_format_features(format)
+            .flags
+            .sample_count_supported(MSAA_SAMPLES);
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("kasumi scene bindings"),
             entries: &[
@@ -327,46 +338,57 @@ impl WgpuBackend {
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/scene.wgsl").into()),
         });
         let error_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("kasumi scene pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: size_of::<Instance>() as wgpu::BufferAddress,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![
-                        0 => Float32x4,
-                        1 => Float32x4,
-                        2 => Float32x4,
-                        3 => Float32x4,
-                        4 => Float32x4,
-                        5 => Float32x4,
-                        6 => Float32x4,
-                    ],
-                })],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let create_pipeline = |label: &'static str, samples: u32| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: size_of::<Instance>() as wgpu::BufferAddress,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &wgpu::vertex_attr_array![
+                            0 => Float32x4,
+                            1 => Float32x4,
+                            2 => Float32x4,
+                            3 => Float32x4,
+                            4 => Float32x4,
+                            5 => Float32x4,
+                            6 => Float32x4,
+                        7 => Float32x4,
+                        ],
+                    })],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleStrip,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState {
+                    count: samples,
+                    ..Default::default()
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let pipeline = create_pipeline("kasumi scene pipeline", 1);
+        let msaa_pipeline = create_pipeline(
+            "kasumi scene MSAA pipeline",
+            if supports_msaa { MSAA_SAMPLES } else { 1 },
+        );
         if let Some(error) = pollster::block_on(error_scope.pop()) {
             return Err(anyhow!("wgpu pipeline validation failed: {error}"));
         }
@@ -417,6 +439,7 @@ impl WgpuBackend {
             queue,
             config,
             pipeline,
+            msaa_pipeline,
             image_bind_group_layout: bind_group_layout,
             glyph_bind_group,
             uniforms,
@@ -431,6 +454,9 @@ impl WgpuBackend {
             warned_large_image: false,
             reconfigure_after_present: false,
             pending_submissions: VecDeque::new(),
+            msaa_texture: None,
+            msaa_view: None,
+            samples: if supports_msaa { MSAA_SAMPLES } else { 1 },
         })
     }
 
@@ -454,11 +480,7 @@ impl WgpuBackend {
         _physical_size: (u32, u32),
         clear: Color,
     ) -> Result<()> {
-        self.queue.write_buffer(
-            &self.uniforms,
-            0,
-            bytemuck::bytes_of(&[viewport.width, viewport.height, 0.0, 0.0]),
-        );
+        self.write_uniforms(viewport);
         self.prepare_instances(runtime, viewport, runtime.scale_factor());
 
         let frame = match self.acquire_frame()? {
@@ -468,6 +490,7 @@ impl WgpuBackend {
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
+        self.ensure_msaa_target();
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -477,9 +500,13 @@ impl WgpuBackend {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("kasumi scene pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view: if self.samples > 1 {
+                        self.msaa_view.as_ref().unwrap_or(&view)
+                    } else {
+                        &view
+                    },
                     depth_slice: None,
-                    resolve_target: None,
+                    resolve_target: if self.samples > 1 { Some(&view) } else { None },
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
                             r: f64::from(clear.r),
@@ -496,7 +523,11 @@ impl WgpuBackend {
                 multiview_mask: None,
             });
             if !self.batches.is_empty() {
-                pass.set_pipeline(&self.pipeline);
+                pass.set_pipeline(if self.samples > 1 {
+                    &self.msaa_pipeline
+                } else {
+                    &self.pipeline
+                });
                 pass.set_vertex_buffer(0, self.vertices.slice(..));
                 for batch in &self.batches {
                     let bind_group = match batch.binding {
@@ -575,13 +606,51 @@ impl WgpuBackend {
         let _ = viewport;
     }
 
+    fn write_uniforms(&self, viewport: Size) {
+        self.queue.write_buffer(
+            &self.uniforms,
+            0,
+            bytemuck::bytes_of(&[viewport.width, viewport.height, 0.0, 0.0]),
+        );
+    }
+
+    fn ensure_msaa_target(&mut self) {
+        if self.samples <= 1 {
+            return;
+        }
+        let size = (self.config.width.max(1), self.config.height.max(1));
+        let recreate = self
+            .msaa_texture
+            .as_ref()
+            .is_none_or(|texture| texture.width() != size.0 || texture.height() != size.1);
+        if !recreate {
+            return;
+        }
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("kasumi MSAA color target"),
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: self.samples,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.config.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.msaa_texture = Some(texture);
+        self.msaa_view = Some(view);
+    }
+
     /// Drops image textures once the cache outgrows its budget. Textures that
     /// were used in the last two frames are kept for as long as possible so
     /// that a still-visible preview does not get re-uploaded every frame.
     fn evict_image_textures(&mut self) {
-        let within_budget = |count: usize, bytes: u64| {
-            count <= IMAGE_CACHE_LIMIT && bytes <= IMAGE_CACHE_BUDGET
-        };
+        let within_budget =
+            |count: usize, bytes: u64| count <= IMAGE_CACHE_LIMIT && bytes <= IMAGE_CACHE_BUDGET;
         if within_budget(self.image_textures.len(), self.image_bytes) {
             return;
         }
@@ -664,18 +733,16 @@ fn configure_surface(
     vsync: bool,
 ) -> Result<wgpu::SurfaceConfiguration> {
     let capabilities = surface.get_capabilities(adapter);
-    let format = capabilities
-        .formats
-        .iter()
-        .copied()
-        .find(|format| {
-            matches!(
-                format,
-                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
-            )
-        })
-        .or_else(|| capabilities.formats.first().copied())
-        .ok_or_else(|| anyhow!("wgpu surface reports no compatible formats"))?;
+    let format = [
+        wgpu::TextureFormat::Bgra8UnormSrgb,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        wgpu::TextureFormat::Bgra8Unorm,
+        wgpu::TextureFormat::Rgba8Unorm,
+    ]
+    .into_iter()
+    .find(|format| capabilities.formats.contains(format))
+    .or_else(|| capabilities.formats.first().copied())
+    .ok_or_else(|| anyhow!("wgpu surface reports no compatible formats"))?;
     let mut config = surface
         .get_default_config(adapter, width.max(1), height.max(1))
         .ok_or_else(|| anyhow!("wgpu surface has no default configuration"))?;
@@ -687,12 +754,14 @@ fn configure_surface(
         wgpu::PresentMode::AutoNoVsync
     };
     config.desired_maximum_frame_latency = 1;
-    if capabilities
+    config.alpha_mode = if capabilities
         .alpha_modes
-        .contains(&wgpu::CompositeAlphaMode::Opaque)
+        .contains(&wgpu::CompositeAlphaMode::PreMultiplied)
     {
-        config.alpha_mode = wgpu::CompositeAlphaMode::Opaque;
-    }
+        wgpu::CompositeAlphaMode::PreMultiplied
+    } else {
+        capabilities.alpha_modes[0]
+    };
     surface.configure(device, &config);
     Ok(config)
 }
@@ -730,7 +799,13 @@ fn append_instances(
     for item in &draw_list.items {
         match item {
             DrawItem::Rect(rect) => {
-                push_batch(batches, &mut current, &mut run_start, out.len() as u32, BatchBinding::Glyph);
+                push_batch(
+                    batches,
+                    &mut current,
+                    &mut run_start,
+                    out.len() as u32,
+                    BatchBinding::Glyph,
+                );
                 out.push(Instance {
                     rect: [
                         rect.rect.x(),
@@ -738,8 +813,8 @@ fn append_instances(
                         rect.rect.width(),
                         rect.rect.height(),
                     ],
-                    color: rect.color.to_array(),
-                    border_color: rect.border_color.to_array(),
+                    color: rect.color.to_linear().to_array(),
+                    border_color: rect.border_color.to_linear().to_array(),
                     radii: rect.radius.to_array(),
                     uv: [0.0; 4],
                     clip: [
@@ -748,7 +823,15 @@ fn append_instances(
                         rect.clip.width(),
                         rect.clip.height(),
                     ],
-                    meta: [0.0, rect.border_width, 0.0, 0.0],
+                    meta: [
+                        0.0,
+                        rect.border_width,
+                        rect.shadow.map_or(0.0, |shadow| shadow.blur.max(0.0)),
+                        rect.shadow.map_or(0.0, |shadow| shadow.offset_y),
+                    ],
+                    shadow_color: rect
+                        .shadow
+                        .map_or([0.0; 4], |shadow| shadow.color.to_linear().to_array()),
                 });
             }
             DrawItem::Glyph(glyph) => {
@@ -773,7 +856,13 @@ fn append_instances(
                 // pixels. The linear atlas sample then lands exactly on texel
                 // centers, which is what keeps text crisp while it scrolls.
                 let (left, top) = entry.quad_origin(whole_x, whole_y);
-                push_batch(batches, &mut current, &mut run_start, out.len() as u32, BatchBinding::Glyph);
+                push_batch(
+                    batches,
+                    &mut current,
+                    &mut run_start,
+                    out.len() as u32,
+                    BatchBinding::Glyph,
+                );
                 out.push(Instance {
                     rect: [
                         left / scale,
@@ -784,7 +873,7 @@ fn append_instances(
                     color: if entry.is_color {
                         [1.0, 1.0, 1.0, glyph.color.a]
                     } else {
-                        glyph.color.to_array()
+                        glyph.color.to_linear().to_array()
                     },
                     border_color: [0.0; 4],
                     radii: [0.0; 4],
@@ -796,6 +885,7 @@ fn append_instances(
                         glyph.clip.height(),
                     ],
                     meta: [if entry.is_color { 2.0 } else { 1.0 }, 0.0, 0.0, 0.0],
+                    shadow_color: [0.0; 4],
                 });
             }
             DrawItem::Image(image) => {
@@ -838,6 +928,7 @@ fn append_instances(
                         image.clip.height(),
                     ],
                     meta: [3.0, 0.0, 0.0, 0.0],
+                    shadow_color: [0.0; 4],
                 });
             }
         }
@@ -922,7 +1013,7 @@ fn image_texture(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });

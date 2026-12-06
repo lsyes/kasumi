@@ -117,9 +117,15 @@ pub enum WindowAction {
     Open(WindowRequest),
     Close(WindowKey),
     Focus(WindowKey),
-    SetTitle { window: WindowKey, title: String },
+    SetTitle {
+        window: WindowKey,
+        title: String,
+    },
     /// Move a window. X11 honors this for override-redirect popups; Wayland
     /// compositors may ignore it for ordinary toplevels, which is why the IME
     /// backend uses a layer-shell surface instead.
-    SetPosition { window: WindowKey, position: Point },
+    SetPosition {
+        window: WindowKey,
+        position: Point,
+    },
 }

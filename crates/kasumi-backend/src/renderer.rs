@@ -15,7 +15,7 @@ use kasumi_paint::TextEngine;
 use crate::atlas::GlyphAtlas;
 use crate::atlas_shelf::Subpixel;
 
-const ATTRIBUTES: u32 = 7;
+const ATTRIBUTES: u32 = 8;
 const FLOATS_PER_INSTANCE: usize = ATTRIBUTES as usize * 4;
 
 #[repr(C)]
@@ -27,9 +27,10 @@ struct Instance {
     radii: [f32; 4],
     uv: [f32; 4],
     clip: [f32; 4],
-    /// x: primitive kind (0 rect, 1 mask glyph, 2 color glyph)
-    /// y: border width in logical pixels
+    /// x: primitive kind (0 rect, 1 mask glyph, 2 color glyph, 3 rounded image)
+    /// y: border width; z/w: shadow blur and vertical offset
     meta: [f32; 4],
+    shadow_color: [f32; 4],
 }
 
 pub struct Renderer {
@@ -37,6 +38,12 @@ pub struct Renderer {
     program: glow::Program,
     vao: glow::VertexArray,
     vbo: glow::Buffer,
+    framebuffer: glow::Framebuffer,
+    multisample_framebuffer: glow::Framebuffer,
+    color_texture: glow::Texture,
+    multisampled_color: glow::Renderbuffer,
+    framebuffer_size: (u32, u32),
+    samples: u32,
     atlas: GlyphAtlas,
     u_viewport: Option<glow::UniformLocation>,
     u_atlas: Option<glow::UniformLocation>,
@@ -69,6 +76,11 @@ impl Renderer {
         let u_atlas = unsafe { gl.get_uniform_location(program, "u_atlas") };
 
         let atlas = GlyphAtlas::new(&gl)?;
+        let supported_samples = unsafe {
+            let samples = gl.get_parameter_i32(glow::MAX_SAMPLES).max(1) as u32;
+            samples
+        };
+        let samples = if supported_samples >= 4 { 4 } else { 1 };
 
         let vao = unsafe {
             gl.create_vertex_array()
@@ -106,15 +118,27 @@ impl Renderer {
             gl.disable(glow::DEPTH_TEST);
             gl.disable(glow::CULL_FACE);
             gl.disable(glow::SCISSOR_TEST);
-            // The framework works in sRGB bytes and writes them directly.
-            gl.disable(glow::FRAMEBUFFER_SRGB);
         }
+
+        let framebuffer = create_framebuffer(&gl)?;
+        let multisample_framebuffer = create_framebuffer(&gl)?;
+        let color_texture = create_color_texture(&gl)?;
+        let multisampled_color = unsafe {
+            gl.create_renderbuffer()
+                .map_err(|error| anyhow!("create multisample renderbuffer: {error}"))?
+        };
 
         Ok(Self {
             gl,
             program,
             vao,
             vbo,
+            framebuffer,
+            multisample_framebuffer,
+            color_texture,
+            multisampled_color,
+            framebuffer_size: (0, 0),
+            samples,
             atlas,
             u_viewport,
             u_atlas,
@@ -134,10 +158,15 @@ impl Renderer {
         if physical_size.0 == 0 || physical_size.1 == 0 {
             return;
         }
+        self.ensure_framebuffer(physical_size);
         let scale = scale_factor.max(0.01);
         unsafe {
             self.gl
+                .bind_framebuffer(glow::FRAMEBUFFER, Some(self.framebuffer));
+            self.gl.enable(glow::FRAMEBUFFER_SRGB);
+            self.gl
                 .viewport(0, 0, physical_size.0 as i32, physical_size.1 as i32);
+            let clear = clear.to_linear();
             self.gl.clear_color(clear.r, clear.g, clear.b, clear.a);
             self.gl.clear(glow::COLOR_BUFFER_BIT);
         }
@@ -155,8 +184,8 @@ impl Renderer {
                             rect.rect.width(),
                             rect.rect.height(),
                         ],
-                        color: rect.color.to_array(),
-                        border_color: rect.border_color.to_array(),
+                        color: rect.color.to_linear().to_array(),
+                        border_color: rect.border_color.to_linear().to_array(),
                         radii: rect.radius.to_array(),
                         uv: [0.0; 4],
                         clip: [
@@ -165,7 +194,15 @@ impl Renderer {
                             rect.clip.width(),
                             rect.clip.height(),
                         ],
-                        meta: [0.0, rect.border_width, 0.0, 0.0],
+                        meta: [
+                            0.0,
+                            rect.border_width,
+                            rect.shadow.map_or(0.0, |shadow| shadow.blur.max(0.0)),
+                            rect.shadow.map_or(0.0, |shadow| shadow.offset_y),
+                        ],
+                        shadow_color: rect
+                            .shadow
+                            .map_or([0.0; 4], |shadow| shadow.color.to_linear().to_array()),
                     });
                 }
                 DrawItem::Glyph(glyph) => {
@@ -200,7 +237,7 @@ impl Renderer {
                     let color = if entry.is_color {
                         [1.0, 1.0, 1.0, glyph.color.a]
                     } else {
-                        glyph.color.to_array()
+                        glyph.color.to_linear().to_array()
                     };
                     self.instances.push(Instance {
                         rect,
@@ -215,6 +252,7 @@ impl Renderer {
                             glyph.clip.height(),
                         ],
                         meta: [if entry.is_color { 2.0 } else { 1.0 }, 0.0, 0.0, 0.0],
+                        shadow_color: [0.0; 4],
                     });
                 }
                 DrawItem::Image(image) => {
@@ -239,6 +277,7 @@ impl Renderer {
                             image.clip.height(),
                         ],
                         meta: [3.0, 0.0, 0.0, 0.0],
+                        shadow_color: [0.0; 4],
                     });
                 }
             }
@@ -273,6 +312,62 @@ impl Renderer {
             self.gl
                 .draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, self.instances.len() as i32);
             self.gl.bind_vertex_array(None);
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            self.gl.disable(glow::FRAMEBUFFER_SRGB);
+            blit_to_default_framebuffer(&self.gl, self.framebuffer, physical_size);
+        }
+    }
+
+    fn ensure_framebuffer(&mut self, size: (u32, u32)) {
+        if self.framebuffer_size == size {
+            return;
+        }
+        self.framebuffer_size = size;
+        unsafe {
+            self.gl
+                .bind_texture(glow::TEXTURE_2D, Some(self.color_texture));
+            self.gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::SRGB8_ALPHA8 as i32,
+                size.0 as i32,
+                size.1 as i32,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(None),
+            );
+            self.gl.bind_texture(glow::TEXTURE_2D, None);
+
+            self.gl
+                .bind_renderbuffer(glow::RENDERBUFFER, Some(self.multisampled_color));
+            self.gl.renderbuffer_storage_multisample(
+                glow::RENDERBUFFER,
+                self.samples as i32,
+                glow::SRGB8_ALPHA8,
+                size.0 as i32,
+                size.1 as i32,
+            );
+            self.gl.bind_renderbuffer(glow::RENDERBUFFER, None);
+
+            self.gl
+                .bind_framebuffer(glow::FRAMEBUFFER, Some(self.framebuffer));
+            self.gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(self.color_texture),
+                0,
+            );
+            self.gl
+                .bind_framebuffer(glow::FRAMEBUFFER, Some(self.multisample_framebuffer));
+            self.gl.framebuffer_renderbuffer(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::RENDERBUFFER,
+                Some(self.multisampled_color),
+            );
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
         }
     }
 }
@@ -281,11 +376,67 @@ impl Drop for Renderer {
     fn drop(&mut self) {
         unsafe {
             let texture = self.atlas.texture();
+            self.gl.delete_texture(self.color_texture);
             self.gl.delete_texture(texture);
+            self.gl.delete_renderbuffer(self.multisampled_color);
+            self.gl.delete_framebuffer(self.multisample_framebuffer);
+            self.gl.delete_framebuffer(self.framebuffer);
             self.gl.delete_buffer(self.vbo);
             self.gl.delete_vertex_array(self.vao);
             self.gl.delete_program(self.program);
         }
+    }
+}
+
+fn create_framebuffer(gl: &glow::Context) -> Result<glow::Framebuffer> {
+    unsafe {
+        gl.create_framebuffer()
+            .map_err(|error| anyhow!("create framebuffer: {error}"))
+    }
+}
+
+fn create_color_texture(gl: &glow::Context) -> Result<glow::Texture> {
+    unsafe {
+        let texture = gl
+            .create_texture()
+            .map_err(|error| anyhow!("create color texture: {error}"))?;
+        gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MIN_FILTER,
+            glow::NEAREST as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MAG_FILTER,
+            glow::NEAREST as i32,
+        );
+        gl.bind_texture(glow::TEXTURE_2D, None);
+        Ok(texture)
+    }
+}
+
+unsafe fn blit_to_default_framebuffer(
+    gl: &glow::Context,
+    framebuffer: glow::Framebuffer,
+    size: (u32, u32),
+) {
+    unsafe {
+        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(framebuffer));
+        gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
+        gl.blit_framebuffer(
+            0,
+            0,
+            size.0 as i32,
+            size.1 as i32,
+            0,
+            0,
+            size.0 as i32,
+            size.1 as i32,
+            glow::COLOR_BUFFER_BIT,
+            glow::NEAREST,
+        );
+        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
     }
 }
 

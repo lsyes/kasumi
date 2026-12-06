@@ -23,10 +23,12 @@ vertex shader expands four vertices per instance; the fragment shader either
 evaluates a rounded-box signed distance field with border coverage, or samples
 the atlas. Output is premultiplied alpha with `ONE, ONE_MINUS_SRC_ALPHA`
 blending. Clipping is a per-instance rectangle test in the fragment shader, not
-a scissor or a rounded clip.
+a scissor or a rounded clip. Both renderers use analytic rounded-box coverage
+and 4× MSAA when the surface format supports it.
 
-Colors are stored as sRGB components and written to a non-sRGB framebuffer.
-There is no linear-light color pipeline.
+Colors are authored as sRGB components. The wgpu path prefers an sRGB surface
+and tagged sRGB atlases; the OpenGL path converts to linear light, renders into
+an SRGB8_ALPHA8 offscreen target and blits the encoded result.
 
 ## Performance
 

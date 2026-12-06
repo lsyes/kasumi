@@ -751,10 +751,15 @@ impl Ui<'_> {
                     height: Length::Px(geometry.height),
                     direction: FlexDirection::Column,
                     background: theme.surface_at_elevation(2),
-                    border_color: theme.colors.outline_variant.fade(0.5),
-                    border_width: 1.0,
+                    border_color: Color::TRANSPARENT,
+                    border_width: 0.0,
                     radius: Corners::all(theme.shape.extra_small),
                     clip: true,
+                    shadow: Some(kasumi_core::Shadow::new(
+                        theme.colors.shadow.with_alpha(0.18),
+                        theme.elevation.level2 * 1.6,
+                        theme.elevation.level2 * 0.3,
+                    )),
                     ..Style::default()
                 },
             );

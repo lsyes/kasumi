@@ -45,7 +45,8 @@ impl GlowBackend {
             attributes = attributes.with_window_level(winit::window::WindowLevel::AlwaysOnTop);
         }
         if let Some(position) = options.position {
-            attributes = attributes.with_position(winit::dpi::LogicalPosition::new(position.x, position.y));
+            attributes =
+                attributes.with_position(winit::dpi::LogicalPosition::new(position.x, position.y));
         }
         #[cfg(unix)]
         {

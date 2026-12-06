@@ -819,9 +819,7 @@ impl Runtime {
                     && self.cx.tree.node_by_id(focused).is_some_and(|node| {
                         matches!(
                             node.kind,
-                            NodeKind::Button
-                                | NodeKind::Checkbox
-                                | NodeKind::Radio
+                            NodeKind::Button | NodeKind::Checkbox | NodeKind::Radio
                         ) && node.sense.is_clickable()
                     })
                 {
@@ -4611,10 +4609,10 @@ mod combo_box_tests {
                 .collect()
         };
         let closed = opacities(&runtime);
-        assert_eq!(closed.len(), 2, "both chevrons exist");
+        assert_eq!(closed.len(), 1, "the field paints one chevron");
         assert!(
-            closed.iter().any(|alpha| *alpha > 0.9) && closed.iter().any(|alpha| *alpha < 0.1),
-            "exactly one chevron is visible when closed: {closed:?}"
+            closed[0] > 0.9,
+            "the closed chevron is fully visible: {closed:?}"
         );
 
         let center = field_center(&runtime);
@@ -4622,11 +4620,7 @@ mod combo_box_tests {
         input.time = 0.2;
         input.events.clear();
         runtime.frame(&mut app, input.clone());
-        let opening = opacities(&runtime);
-        assert!(
-            opening.iter().all(|alpha| *alpha > 0.05 && *alpha < 0.95),
-            "mid-animation the chevrons blend: {opening:?}"
-        );
+        assert_eq!(opacities(&runtime).len(), 1);
     }
 }
 

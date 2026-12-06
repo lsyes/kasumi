@@ -178,7 +178,10 @@ fn free_paint_node(
         border_width = border_width.max(2.0);
     }
 
-    if background.a > 0.0 || (border_width > 0.0 && border_color.a > 0.0) {
+    if background.a > 0.0
+        || (border_width > 0.0 && border_color.a > 0.0)
+        || node.style.shadow.is_some_and(|shadow| shadow.color.a > 0.0)
+    {
         out.push_rect(RectPrimitive {
             rect,
             color: background,
@@ -186,6 +189,10 @@ fn free_paint_node(
             border_width,
             radius: node.style.radius,
             clip,
+            shadow: node.style.shadow.map(|shadow| kasumi_core::Shadow {
+                color: shadow.color.fade(opacity),
+                ..shadow
+            }),
         });
         stats.rects += 1;
     }
@@ -367,6 +374,7 @@ fn paint_text(
             border_width: 0.0,
             radius: Corners::ZERO,
             clip: clip.intersect(content_rect),
+            shadow: None,
         });
         stats.rects += 1;
     }
@@ -393,6 +401,7 @@ fn paint_text(
             border_width: 0.0,
             radius: Corners::ZERO,
             clip: clip.intersect(content_rect),
+            shadow: None,
         });
         stats.rects += 1;
     }
@@ -429,6 +438,7 @@ fn paint_text(
             border_width: 0.0,
             radius: Corners::ZERO,
             clip: clip.intersect(content_rect),
+            shadow: None,
         });
         stats.rects += 1;
     }
@@ -447,6 +457,7 @@ fn paint_text(
             border_width: 0.0,
             radius: kasumi_core::Corners::ZERO,
             clip: clip.intersect(content_rect),
+            shadow: None,
         });
         stats.rects += 1;
     }
@@ -541,6 +552,7 @@ fn paint_slider(
         border_width: 0.0,
         radius: Corners::all(2.5),
         clip,
+        shadow: None,
     });
     out.push_rect(RectPrimitive {
         rect: Rect::from_xywh(
@@ -554,6 +566,7 @@ fn paint_slider(
         border_width: 0.0,
         radius: Corners::all(2.5),
         clip,
+        shadow: None,
     });
     out.push_rect(RectPrimitive {
         rect: Rect::from_xywh(thumb_x, rect.center().y - 9.0, 18.0, 18.0),
@@ -562,6 +575,7 @@ fn paint_slider(
         border_width: 0.0,
         radius: Corners::all(9.0),
         clip,
+        shadow: None,
     });
     stats.rects += 3;
 }
@@ -611,6 +625,7 @@ fn paint_switch(
             border_width: 0.0,
             radius: Corners::all(diameter / 2.0),
             clip,
+            shadow: None,
         });
         stats.rects += 1;
     }
@@ -626,6 +641,7 @@ fn paint_switch(
         },
         radius: Corners::all(track_height / 2.0),
         clip,
+        shadow: None,
     });
     stats.rects += 1;
 
@@ -661,6 +677,7 @@ fn paint_switch(
         border_width: 0.0,
         radius: Corners::all(thumb / 2.0),
         clip,
+        shadow: None,
     });
     stats.rects += 1;
 }
@@ -703,6 +720,7 @@ fn paint_switch_icon(
             border_width: 0.0,
             radius: Corners::all(stroke / 2.0),
             clip,
+            shadow: None,
         });
         *rects += 1;
     }
@@ -733,6 +751,7 @@ fn paint_progress(
         border_width: 0.0,
         radius: node.style.radius,
         clip,
+        shadow: None,
     });
     stats.rects += 1;
 }
@@ -786,6 +805,7 @@ fn paint_scrollbars(
             border_width: 0.0,
             radius: Corners::all(3.5),
             clip,
+            shadow: None,
         });
         out.push_rect(RectPrimitive {
             rect: thumb,
@@ -799,6 +819,7 @@ fn paint_scrollbars(
             border_width: 0.0,
             radius: Corners::all(2.0),
             clip,
+            shadow: None,
         });
         stats.rects += 2;
     }
@@ -837,6 +858,7 @@ fn paint_scrollbars(
             border_width: 0.0,
             radius: Corners::all(3.5),
             clip,
+            shadow: None,
         });
         out.push_rect(RectPrimitive {
             rect: thumb,
@@ -850,6 +872,7 @@ fn paint_scrollbars(
             border_width: 0.0,
             radius: Corners::all(2.0),
             clip,
+            shadow: None,
         });
         stats.rects += 2;
     }

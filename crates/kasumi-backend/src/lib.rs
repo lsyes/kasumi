@@ -43,9 +43,9 @@ mod atlas_shelf;
 mod glow_backend;
 #[cfg(feature = "glow")]
 pub mod renderer;
+pub mod tray;
 #[cfg(target_os = "linux")]
 mod x11;
-pub mod tray;
 
 /// The graphics API selected for this build.
 pub const RENDERER: &str = if cfg!(feature = "wgpu") {
@@ -719,8 +719,7 @@ impl<A: App> BackendApp<A> {
                     };
                     if let Some(win) = win {
                         win.set_outer_position(winit::dpi::LogicalPosition::new(
-                            position.x,
-                            position.y,
+                            position.x, position.y,
                         ));
                     }
                 }
@@ -983,9 +982,7 @@ pub fn run<A: App + 'static>(app: A, options: WindowOptions) -> Result<()> {
         use winit::platform::x11::EventLoopBuilderExtX11 as _;
         builder.with_x11();
     }
-    let event_loop: EventLoop<()> = builder
-        .build()
-        .context("creating the winit event loop")?;
+    let event_loop: EventLoop<()> = builder.build().context("creating the winit event loop")?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
 

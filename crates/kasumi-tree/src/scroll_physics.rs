@@ -171,23 +171,7 @@ impl ScrollPhysics {
 
     /// The current velocity in logical pixels per second.
     pub fn velocity(&self, now: f64) -> Point {
-        let Some(destination) = self.destination else {
-            return Point::ZERO;
-        };
-
-        let progress = self.progress(now);
-        if progress >= 1.0 {
-            return Point::ZERO;
-        }
-
-        let slope = smooth_scroll_curve_slope(progress as f32, self.segment.slope);
-        let delta = destination - self.segment.start;
-        let scale = slope as f64 / self.segment.duration.max(f64::EPSILON);
-
-        Point::new(
-            (delta.x as f64 * scale) as f32,
-            (delta.y as f64 * scale) as f32,
-        )
+        self.velocity_at(now)
     }
 
     /// The current segment duration in milliseconds, or `0` while idle.
@@ -245,23 +229,37 @@ impl ScrollPhysics {
 
     fn retarget_segment(&mut self, now: f64, destination: Point) {
         let start = self.position_at(now);
-        let velocity = self.animated_slope_velocity(now);
         let delta = destination - start;
 
-        // Chromium retargets from the signed dimension with the largest
-        // magnitude.
+        // The easing curve is scalar and drives both axes. Select the
+        // dimension with the largest absolute delta while preserving its sign,
+        // and take the initial slope from that same axis's velocity.
         let max_dimension = if delta.x.abs() > delta.y.abs() {
             delta.x
         } else {
             delta.y
+        };
+        // Preserve momentum only while the new destination continues in the
+        // same direction. A reversal starts at rest so it cannot drift back
+        // toward the abandoned target before accelerating away.
+        let velocity = self.velocity_at_clamped(now, false);
+        let max_velocity = if delta.x.abs() > delta.y.abs() {
+            velocity.x
+        } else {
+            velocity.y
+        };
+        let max_velocity = if max_velocity * max_dimension > 0.0 {
+            max_velocity
+        } else {
+            0.0
         };
 
         // A short new delta at high velocity would otherwise get a long
         // duration and feel like rubber banding. Only a bound with the same
         // sign as the new motion applies; a reversal starts a normal segment.
         let mut duration = smooth_scroll_duration(max_dimension.abs());
-        if velocity.abs() > 0.01 {
-            let bound = SMOOTH_SCROLL_RETARGET_VELOCITY_BOUND * max_dimension / velocity;
+        if max_velocity.abs() > 0.01 {
+            let bound = SMOOTH_SCROLL_RETARGET_VELOCITY_BOUND * max_dimension / max_velocity;
             if bound > 0.0 {
                 duration = duration.min(bound as f64);
             }
@@ -272,7 +270,7 @@ impl ScrollPhysics {
             return;
         }
 
-        let slope = (velocity as f64 * duration / max_dimension as f64).clamp(
+        let slope = (max_velocity as f64 * duration / max_dimension as f64).clamp(
             -SMOOTH_SCROLL_SLOPE_CLAMP as f64,
             SMOOTH_SCROLL_SLOPE_CLAMP as f64,
         ) as f32;
@@ -287,26 +285,31 @@ impl ScrollPhysics {
         };
     }
 
-    /// The signed velocity along the segment's dominant dimension.
-    fn animated_slope_velocity(&self, now: f64) -> f32 {
+    fn velocity_at(&self, now: f64) -> Point {
+        self.velocity_at_clamped(now, true)
+    }
+
+    fn velocity_at_clamped(&self, now: f64, clamp_start: bool) -> Point {
         let Some(destination) = self.destination else {
-            return 0.0;
+            return Point::ZERO;
         };
 
-        let progress = self.progress(now);
+        let progress = if clamp_start {
+            self.progress(now)
+        } else {
+            ((now - self.segment.started) / self.segment.duration.max(f64::EPSILON)).min(1.0)
+        };
         if progress >= 1.0 {
-            return 0.0;
+            return Point::ZERO;
         }
 
         let delta = destination - self.segment.start;
-        let max_dimension = if delta.x.abs() > delta.y.abs() {
-            delta.x
-        } else {
-            delta.y
-        };
-
-        smooth_scroll_curve_slope(progress as f32, self.segment.slope) * max_dimension
-            / self.segment.duration.max(f64::EPSILON) as f32
+        let scale = smooth_scroll_curve_slope(progress as f32, self.segment.slope) as f64
+            / self.segment.duration.max(f64::EPSILON);
+        Point::new(
+            (delta.x as f64 * scale) as f32,
+            (delta.y as f64 * scale) as f32,
+        )
     }
 
     fn settle(&mut self, destination: Point) {
@@ -359,7 +362,8 @@ fn smooth_scroll_curve_slope(time: f32, slope: f32) -> f32 {
     let x_prime = 3.0 * x1 * os * (1.0 - 3.0 * s) + 3.0 * x2 * s * (2.0 - 3.0 * s) + 3.0 * s * s;
     let y_prime = 3.0 * y1 * os * (1.0 - 3.0 * s) + 3.0 * s * (2.0 - 3.0 * s) + 3.0 * s * s;
 
-    y_prime / x_prime
+    let slope = y_prime / x_prime;
+    if slope.is_finite() { slope } else { 0.0 }
 }
 
 /// Solves `x(s) = time` for the easing curve's x-axis.
@@ -495,5 +499,55 @@ mod tests {
         assert!(!physics.is_animating());
         assert_eq!(physics.position(), Point::new(0.0, 40.0));
         assert_eq!(physics.target(), Point::new(0.0, 40.0));
+    }
+
+    #[test]
+    fn reversal_uses_the_new_direction_without_rubber_banding() {
+        let mut physics = scrolling_physics(Point::new(0.0, 120.0), 0.0);
+        physics.step(0.05);
+        let before = physics.position().y;
+        assert!(before > 0.0);
+
+        physics.scroll_to(0.05, Point::ZERO);
+        assert!((physics.position().y - before).abs() < 0.01);
+
+        let mut previous = physics.position().y;
+        for frame in 1..=40 {
+            physics.step(0.05 + frame as f64 / 120.0);
+            let current = physics.position().y;
+            assert!(
+                current <= previous + 0.001,
+                "reversal moved back toward the old target at frame {frame}"
+            );
+            assert!(current >= -0.001);
+            previous = current;
+        }
+        assert_eq!(physics.position(), Point::ZERO);
+    }
+
+    #[test]
+    fn diagonal_retarget_preserves_both_axis_velocities() {
+        let mut physics = scrolling_physics(Point::new(180.0, 120.0), 0.0);
+        physics.step(0.05);
+        let before = physics.position();
+        physics.scroll_to(0.05, Point::new(240.0, 240.0));
+        assert!((physics.position().x - before.x).abs() < 0.01);
+        assert!((physics.position().y - before.y).abs() < 0.01);
+
+        let velocity = physics.velocity(0.05);
+        assert!(velocity.x > 0.0);
+        assert!(velocity.y > 0.0);
+        physics.step(0.06);
+        assert!(physics.position().x > before.x);
+        assert!(physics.position().y > before.y);
+    }
+
+    #[test]
+    fn non_finite_curve_values_do_not_leak_into_velocity() {
+        let physics = scrolling_physics(Point::new(120.0, 0.0), 0.0);
+        for time in [-1.0, 0.0, 0.5, 1.0, 2.0] {
+            let velocity = physics.velocity(time);
+            assert!(velocity.x.is_finite() && velocity.y.is_finite());
+        }
     }
 }

@@ -123,8 +123,8 @@ collapsible group and a theme-mode footer entry.
 
 `Ui::card(Card::new(), |ui| ..)` declares a themed column container. `Card`
 selects the elevated, filled or outlined treatment and controls padding, gap,
-size and radius. Elevated cards use a tonal surface plus a hairline border;
-the renderer does not implement shadows yet. A clickable card gets a pointer
+size and radius. Elevated cards use a tonal surface plus a soft procedural
+shadow. A clickable card gets a pointer
 cursor, keyboard focus and a previous-frame hover tint.
 
 `Ui::dialog(Dialog::new(&open).title(..), |ui| ..)` renders a modal through the
@@ -390,10 +390,11 @@ theme.motion.easing.emphasized; // cubic-bezier(0.2, 0, 0, 1)
 theme.state.hover;              // 0.08
 ```
 
-The paint layer has no shadow primitive yet, so elevated components use tonal
-surface containers instead of real shadows. `Card` maps to surface-container-low
+Elevated components combine tonal surface containers with a soft procedural
+shadow. `Card` maps to surface-container-low
 (elevated), surface-container-highest (filled) and surface + outline
-(outlined). Dialogs use surface-container-high with a 28 dp radius and a 32%
+(outlined). Dialogs use surface-container-high with a 28 dp radius, an
+elevation shadow and a 32%
 scrim. Buttons expose filled, tonal, outlined, text and elevated emphasis plus
 the legacy `primary`/`secondary`/`subtle` aliases. Menus, tooltips, text fields,
 checkboxes, radios, sliders, progress indicators and scrollbars all read the

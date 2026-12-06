@@ -810,6 +810,11 @@ impl<'a> Ui<'a> {
                         .width(width)
                         .max_width(width)
                         .radius(theme.shape.extra_large)
+                        .shadow(
+                            theme.colors.shadow.with_alpha(0.20),
+                            theme.elevation.level3 * 2.0,
+                            theme.elevation.level3 * 0.35,
+                        )
                         .background(theme.colors.surface_container_high),
                     |ui| {
                         if let Some(title) = &title {
@@ -1192,6 +1197,20 @@ impl<'a> Ui<'a> {
     pub fn radius(&mut self, radius: f32) -> &mut Self {
         self.edit_style(|style| {
             style.set_radius(radius);
+        })
+    }
+
+    /// Adds a soft shadow behind the current container.
+    ///
+    /// `blur` is the falloff radius and `offset_y` moves the shadow down.
+    /// Shadows do not participate in layout.
+    pub fn shadow(&mut self, color: kasumi_core::Color, blur: f32, offset_y: f32) -> &mut Self {
+        self.edit_style(|style| {
+            style.set_shadow(Some(kasumi_core::Shadow::new(
+                color,
+                blur.max(0.0),
+                offset_y,
+            )));
         })
     }
 

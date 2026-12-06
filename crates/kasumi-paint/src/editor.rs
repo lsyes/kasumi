@@ -115,6 +115,7 @@ pub fn push_flat_rect(out: &mut DrawList, rect: Rect, color: Color, clip: Rect) 
         border_width: 0.0,
         radius: Corners::ZERO,
         clip,
+        shadow: None,
     });
 }
 

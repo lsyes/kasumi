@@ -6,6 +6,7 @@ struct Instance {
     @location(4) uv: vec4<f32>,
     @location(5) clip: vec4<f32>,
     @location(6) kind_data: vec4<f32>,
+    @location(7) shadow_color: vec4<f32>,
 }
 
 struct Uniforms {
@@ -27,6 +28,7 @@ struct VertexOutput {
     @location(5) @interpolate(flat) radii: vec4<f32>,
     @location(6) @interpolate(flat) clip: vec4<f32>,
     @location(7) @interpolate(flat) kind_data: vec4<f32>,
+    @location(8) @interpolate(flat) shadow_color: vec4<f32>,
 }
 
 @vertex
@@ -53,6 +55,7 @@ fn vs_main(instance: Instance, @builtin(vertex_index) vertex_index: u32) -> Vert
     output.radii = instance.radii;
     output.clip = instance.clip;
     output.kind_data = instance.kind_data;
+    output.shadow_color = instance.shadow_color;
     return output;
 }
 
@@ -88,10 +91,21 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
         let distance = sd_rounded_box(point, half_size, input.radii);
         let aa = max(fwidth(distance), 0.0001);
         let coverage = clamp(0.5 - distance / aa, 0.0, 1.0);
-        let border_width = input.kind_data.y;
+
+        var shadow_alpha = 0.0;
+        if input.kind_data.z > 0.0 {
+            let blurred_point = point - vec2<f32>(0.0, input.kind_data.w);
+            let shadow_distance = sd_rounded_box(blurred_point, half_size, input.radii);
+            let sigma = max(input.kind_data.z * 0.5, 0.5);
+            let falloff = exp(-max(shadow_distance, 0.0) * max(shadow_distance, 0.0)
+                / (2.0 * sigma * sigma));
+            shadow_alpha =
+                falloff * clamp(0.5 - shadow_distance / aa, 0.0, 1.0) * input.shadow_color.a;
+        }
         var border_alpha = 0.0;
         var border_rgb = vec3<f32>(0.0);
         var fill_coverage = coverage;
+        let border_width = input.kind_data.y;
         if border_width > 0.0 && input.border_color.a > 0.0 {
             let inner_half = max(half_size - vec2<f32>(border_width), vec2<f32>(0.0));
             let inner_radii = max(input.radii - vec4<f32>(border_width), vec4<f32>(0.0));
@@ -105,7 +119,9 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
         let background_rgb = input.color.rgb * background_alpha;
         let rgb = border_rgb + background_rgb * (1.0 - border_alpha);
         let alpha = border_alpha + background_alpha * (1.0 - border_alpha);
-        return vec4<f32>(rgb, alpha);
+        let combined_alpha = alpha + shadow_alpha * (1.0 - alpha);
+        let rgba = input.shadow_color.rgb * shadow_alpha + rgb * (1.0 - shadow_alpha);
+        return vec4<f32>(rgba, combined_alpha);
     } else if kind == 1u {
         let mask = textureSample(atlas_texture, atlas_sampler, input.uv).r;
         let alpha = mask * input.color.a;

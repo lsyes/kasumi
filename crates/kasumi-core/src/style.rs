@@ -5,6 +5,7 @@
 //! visual fields. No handle, no lifetime, no interior mutability.
 
 use crate::color::Color;
+use crate::draw::Shadow;
 use crate::geometry::{Corners, Edges};
 use crate::text::TextStyle;
 
@@ -200,6 +201,8 @@ pub struct Style {
     pub border_color: Color,
     pub border_width: f32,
     pub radius: Corners,
+    /// Optional soft shadow painted behind the box. Purely visual.
+    pub shadow: Option<Shadow>,
     /// Drawn as an inset ring when the node has keyboard focus. Purely visual;
     /// does not participate in layout.
     pub focus_ring: Color,
@@ -255,6 +258,7 @@ impl Default for Style {
             border_color: Color::TRANSPARENT,
             border_width: 0.0,
             radius: Corners::ZERO,
+            shadow: None,
             focus_ring: Color::TRANSPARENT,
             state_layer: Color::TRANSPARENT,
             clip: false,
@@ -334,6 +338,11 @@ impl Style {
 
     pub fn set_radius(&mut self, radius: f32) -> &mut Self {
         self.radius = Corners::all(radius);
+        self
+    }
+
+    pub fn set_shadow(&mut self, shadow: Option<Shadow>) -> &mut Self {
+        self.shadow = shadow;
         self
     }
 

@@ -1160,7 +1160,7 @@ fn surfaces_page(ui: &mut Ui, theme: &Theme, handles: &Handles) {
                 (
                     CardVariant::Elevated,
                     "Elevated",
-                    "Tonal surface plus a hairline border. The paint layer has no shadows yet, so elevation is expressed with surface roles.",
+                    "Tonal surface plus a soft procedural elevation shadow. Surface roles still shift with the elevation level.",
                 ),
                 (
                     CardVariant::Filled,

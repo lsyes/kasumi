@@ -117,15 +117,20 @@ Scrolling remains available when a scroll view hides its scrollbar with
 `ScrollView::scrollbars(false)`; only the rail and thumb paint calls are
 suppressed.
 
-One `#[repr(C)]` instance struct describes rectangles, glyphs and images. The
-vertex shader expands four vertices per instance; the fragment shader either
-evaluates a rounded-box signed distance field with border coverage, or samples
+One `#[repr(C)]` instance struct describes rectangles, glyphs and images. Its
+eighth attribute carries the shadow color. The vertex shader expands
+four vertices per instance; the fragment shader either evaluates a rounded-box
+signed distance field with border and procedural shadow coverage, or samples
 the atlas. Output is premultiplied alpha with `ONE, ONE_MINUS_SRC_ALPHA`
 blending. Clipping is a per-instance rectangle test in the fragment shader, not
-a scissor or a rounded clip.
+a scissor or a rounded clip. Corners use analytic signed-distance coverage;
+both backends also request 4× MSAA where the surface format supports it.
 
-Colors are stored as sRGB components and written to a non-sRGB framebuffer.
-There is no linear-light color pipeline.
+Colors are authored as sRGB components. The wgpu path selects an sRGB surface
+and tagged sRGB atlas textures, with explicit linear conversion for vertex
+colors. The OpenGL path converts geometry and atlas colors to linear light,
+renders into an SRGB8_ALPHA8 offscreen target, and blits the encoded result to
+the default framebuffer. Both render 4× MSAA when supported.
 
 ## 动画
 
@@ -304,8 +309,9 @@ scene shader parses with the exact wgpu/Naga version in the lockfile.
   windows on the following frame.
 - Future-backed resources use a poll-and-park executor, not an async I/O
   reactor. Bring a reactor inside the future if the work needs one.
-- Material elevation is tonal, not shadow-based: the paint layer has no blurred
-  shadow primitive yet.
+- Material elevation combines tonal surfaces with a procedural rounded-box
+  shadow; the falloff remains an approximation rather than a true Gaussian
+  blur.
 - Dynamic color depends on `material-color-utilities`, which has no stable
   release yet; the demo pins `1.0.0-dev.18`. `seed_from_image` samples the image and uses the public Material scorer; the
   dependency does not expose its Wu quantizer, so it ranks the sampled colors
@@ -337,7 +343,8 @@ scene shader parses with the exact wgpu/Naga version in the lockfile.
   children to the rounded shape.
 - Transforms are paint-time only and do not affect hit testing or layout.
   Exiting transition content is retained but no longer interactive.
-- Colors are not managed in linear light.
+- Shadows use an analytic falloff rather than convolution, so very large blur
+  radii look softer but not physically Gaussian.
 - Every rendered frame rebuilds and uploads the instance buffer; there is no GPU
   damage tracking or retained scene cache.
 - winit is not vendored. The backend uses the crates.io releases.

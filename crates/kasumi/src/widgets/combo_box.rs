@@ -227,10 +227,15 @@ impl Widget for ComboBox {
                     padding: Edges::xy(0.0, PANEL_PADDING),
                     gap: 0.0,
                     background: theme.surface_at_elevation(2),
-                    border_color: theme.colors.outline_variant.fade(0.5),
-                    border_width: 1.0,
+                    border_color: Color::TRANSPARENT,
+                    border_width: 0.0,
                     radius: Corners::all(theme.shape.extra_small),
                     clip: true,
+                    shadow: Some(kasumi_core::Shadow::new(
+                        theme.colors.shadow.with_alpha(0.18),
+                        theme.elevation.level2 * 1.6,
+                        theme.elevation.level2 * 0.3,
+                    )),
                     ..Style::default()
                 },
                 |ui| {
@@ -400,15 +405,19 @@ fn selection_node(
         node,
         Style {
             text: chevron_style.clone(),
-                    width: Length::Px(16.0),
-                    min_width: Length::Px(16.0),
-                    flex_shrink: 0.0,
-                    align_self: Align::Center,
-                    ..Style::default()
+            width: Length::Px(16.0),
+            min_width: Length::Px(16.0),
+            flex_shrink: 0.0,
+            align_self: Align::Center,
+            ..Style::default()
         },
     );
-    let glyph = if progress > 0.5 { "▴" } else { "▾" };
+    let glyph = chevron_for_progress(progress);
     ui.set_text_on(node, glyph.to_owned(), chevron_style.clone());
+}
+
+fn chevron_for_progress(progress: f32) -> &'static str {
+    if progress > 0.5 { "▴" } else { "▾" }
 }
 
 /// Declares one option row. Returns true when it was activated.
@@ -535,12 +544,11 @@ mod tests {
     }
 
     #[test]
-    fn the_chevron_cross_fade_covers_both_states() {
-        for progress in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
-            let down = 1.0 - progress;
-            let up = progress;
-            assert!((down + up - 1.0).abs() < 1e-6);
-            assert!((0.0..=1.0).contains(&down));
-        }
+    fn the_chevron_switches_at_the_midpoint() {
+        assert_eq!(chevron_for_progress(0.0), "▾");
+        assert_eq!(chevron_for_progress(0.49), "▾");
+        assert_eq!(chevron_for_progress(0.5), "▾");
+        assert_eq!(chevron_for_progress(0.51), "▴");
+        assert_eq!(chevron_for_progress(1.0), "▴");
     }
 }

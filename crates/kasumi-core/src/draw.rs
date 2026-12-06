@@ -13,11 +13,34 @@ use std::sync::Arc;
 #[derive(Debug, Clone, PartialEq)]
 pub struct RectPrimitive {
     pub rect: Rect,
+    /// Straight-alpha fill color in sRGB component space.
     pub color: Color,
     pub border_color: Color,
     pub border_width: f32,
     pub radius: Corners,
     pub clip: Rect,
+    /// Gaussian-like shadow below the rounded box, in logical pixels.
+    pub shadow: Option<Shadow>,
+}
+
+/// A soft elevation shadow evaluated procedurally by the renderer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Shadow {
+    pub color: Color,
+    /// Blur radius in logical pixels.
+    pub blur: f32,
+    /// Downward offset in logical pixels.
+    pub offset_y: f32,
+}
+
+impl Shadow {
+    pub const fn new(color: Color, blur: f32, offset_y: f32) -> Self {
+        Self {
+            color,
+            blur,
+            offset_y,
+        }
+    }
 }
 
 /// A glyph positioned by the paint pass. The atlas UV and final pixel rect are
@@ -37,8 +60,8 @@ pub struct GlyphPrimitive {
     pub clip: Rect,
 }
 
-/// A textured RGBA image. The backend uploads `image` once and reuses it across
-/// frames using its content-derived id.
+/// A textured sRGB RGBA image. The backend uploads `image` once and reuses it
+/// across frames using its content-derived id.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImagePrimitive {
     pub rect: Rect,

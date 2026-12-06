@@ -1,10 +1,9 @@
 //! Colors are stored as non-premultiplied sRGB components in `0.0..=1.0`.
 //!
-//! The skeleton does not perform a linear-light color pipeline; the renderer
-//! writes these components to a non-sRGB framebuffer. This keeps blending
-//! predictable across the GL configs we can obtain on Linux and matches what
-//! most simple toolkits do. A linear pipeline can be added without touching
-//! the UI layer.
+//! The UI and theme operate in familiar sRGB component space. Backends convert
+//! to linear light for compositing and encode back to the display transfer
+//! function, so alpha blending of translucent surfaces remains perceptually
+//! correct.
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct Color {
@@ -122,6 +121,44 @@ impl Color {
     pub fn premultiplied(self) -> [f32; 4] {
         [self.r * self.a, self.g * self.a, self.b * self.a, self.a]
     }
+
+    /// Converts the sRGB components to linear light, preserving alpha.
+    pub fn to_linear(self) -> Self {
+        Self {
+            r: srgb_component_to_linear(self.r),
+            g: srgb_component_to_linear(self.g),
+            b: srgb_component_to_linear(self.b),
+            a: self.a,
+        }
+    }
+
+    /// Converts linear-light components back to sRGB, preserving alpha.
+    pub fn to_srgb(self) -> Self {
+        Self {
+            r: linear_component_to_srgb(self.r),
+            g: linear_component_to_srgb(self.g),
+            b: linear_component_to_srgb(self.b),
+            a: self.a,
+        }
+    }
+}
+
+fn srgb_component_to_linear(value: f32) -> f32 {
+    let value = value.clamp(0.0, 1.0);
+    if value <= 0.04045 {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_component_to_srgb(value: f32) -> f32 {
+    let value = value.clamp(0.0, 1.0);
+    if value <= 0.003_130_8 {
+        value * 12.92
+    } else {
+        1.055 * value.powf(1.0 / 2.4) - 0.055
+    }
 }
 
 #[cfg(test)]
@@ -142,5 +179,15 @@ mod tests {
             Color::BLACK.lerp(Color::WHITE, 0.5),
             Color::rgb(0.5, 0.5, 0.5)
         );
+    }
+
+    #[test]
+    fn srgb_and_linear_round_trip() {
+        let color = Color::rgba(0.2, 0.5, 0.8, 0.4);
+        let round_trip = color.to_linear().to_srgb();
+        assert!((round_trip.r - color.r).abs() < 1e-5);
+        assert!((round_trip.g - color.g).abs() < 1e-5);
+        assert!((round_trip.b - color.b).abs() < 1e-5);
+        assert_eq!(round_trip.a, color.a);
     }
 }
