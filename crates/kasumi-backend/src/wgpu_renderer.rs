@@ -23,6 +23,7 @@ const ATTRIBUTES: usize = 8;
 const FLOATS_PER_INSTANCE: usize = ATTRIBUTES * 4;
 const MIN_INSTANCE_BYTES: u64 = (FLOATS_PER_INSTANCE * size_of::<f32>() * 64) as u64;
 const MSAA_SAMPLES: u32 = 4;
+const GLYPH_ATLAS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 /// Images live in their own textures instead of the glyph atlas: a decoded
 /// photo or a rendered PDF page is far too large for the 2048px atlas, and
@@ -63,7 +64,11 @@ impl WgpuAtlas {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            // Mask glyphs store antialiasing coverage in every channel. The
+            // coverage values are already linear alpha weights, so this atlas
+            // must stay unorm; tagging it sRGB would decode the masks and fade
+            // every glyph edge. The shader decodes only color glyph RGB.
+            format: GLYPH_ATLAS_FORMAT,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
@@ -1071,9 +1076,16 @@ fn image_texture(
 
 #[cfg(test)]
 mod tests {
+    use super::GLYPH_ATLAS_FORMAT;
+
     #[test]
     fn scene_shader_parses() {
         let source = include_str!("../shaders/scene.wgsl");
         wgpu::naga::front::wgsl::parse_str(source).expect("scene.wgsl must parse");
+    }
+
+    #[test]
+    fn glyph_masks_bypass_srgb_sampling() {
+        assert!(!GLYPH_ATLAS_FORMAT.is_srgb());
     }
 }

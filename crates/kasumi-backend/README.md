@@ -26,8 +26,9 @@ blending. Clipping is a per-instance rectangle test in the fragment shader, not
 a scissor or a rounded clip. Both renderers use analytic rounded-box coverage
 and 4× MSAA when the surface format supports it.
 
-Colors are authored as sRGB components. The wgpu path prefers an sRGB surface
-and tagged sRGB atlases; the OpenGL path converts to linear light, renders into
+Colors are authored as sRGB components. The wgpu path prefers an sRGB surface;
+glyph masks remain linear coverage in an unorm atlas while color glyphs are
+decoded in the shader. The OpenGL path converts to linear light, renders into
 an SRGB8_ALPHA8 offscreen target and blits the encoded result.
 
 ## Performance

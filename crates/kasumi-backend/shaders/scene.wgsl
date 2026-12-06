@@ -70,6 +70,14 @@ fn sd_rounded_box(point: vec2<f32>, half_size: vec2<f32>, radii: vec4<f32>) -> f
     return min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0))) - clamped_radius;
 }
 
+fn srgb_to_linear(value: vec3<f32>) -> vec3<f32> {
+    return mix(
+        value / 12.92,
+        pow((value + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)),
+        step(vec3<f32>(0.04045), value),
+    );
+}
+
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let absolute = input.rect.xy + input.local_position;
@@ -129,7 +137,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     } else if kind == 2u {
         let sprite = textureSample(atlas_texture, atlas_sampler, input.uv);
         let alpha = sprite.a * input.color.a;
-        return vec4<f32>(sprite.rgb * alpha, alpha);
+        return vec4<f32>(srgb_to_linear(sprite.rgb) * alpha, alpha);
     } else {
         let sprite = textureSample(atlas_texture, atlas_sampler, input.uv);
         let distance = sd_rounded_box(point, half_size, input.radii);
