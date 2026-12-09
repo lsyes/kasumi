@@ -14,6 +14,10 @@ impl ResponseFlags {
     pub const CHANGED: ResponseFlags = ResponseFlags(1 << 5);
     pub const DRAGGED: ResponseFlags = ResponseFlags(1 << 6);
     pub const CONTEXT_CLICKED: ResponseFlags = ResponseFlags(1 << 7);
+    /// The interaction arrived from a finger, not a mouse or pen.
+    pub const TOUCHED: ResponseFlags = ResponseFlags(1 << 8);
+    /// A double tap or triple tap landed on this widget.
+    pub const MULTI_TAP: ResponseFlags = ResponseFlags(1 << 9);
 
     pub fn contains(self, other: ResponseFlags) -> bool {
         self.0 & other.0 == other.0
@@ -90,6 +94,20 @@ impl Response {
 
     pub fn context_clicked(&self) -> bool {
         self.flags.contains(ResponseFlags::CONTEXT_CLICKED)
+    }
+
+    /// True when the current press, drag or release came from a finger.
+    ///
+    /// Widgets do not need this to work under touch; it lets an application
+    /// enlarge hit areas or show touch-specific chrome.
+    pub fn touched(&self) -> bool {
+        self.flags.contains(ResponseFlags::TOUCHED)
+    }
+
+    /// True when a completed double or triple tap landed on this widget.
+    /// Single taps only report `clicked`.
+    pub fn multi_tap(&self) -> bool {
+        self.flags.contains(ResponseFlags::MULTI_TAP)
     }
 
     pub fn scroll_offset(&self) -> Point {

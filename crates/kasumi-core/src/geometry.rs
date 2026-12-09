@@ -52,6 +52,10 @@ impl Vec2 {
     pub const fn new(x: f32, y: f32) -> Self {
         Self { x, y }
     }
+
+    pub fn length(self) -> f32 {
+        self.x.hypot(self.y)
+    }
 }
 
 impl Add for Vec2 {
@@ -235,6 +239,21 @@ impl Rect {
         Self::new(
             Point::new(self.origin.x + offset.x, self.origin.y + offset.y),
             self.size,
+        )
+    }
+
+    /// Grows the rectangle by `amount` on every side.
+    ///
+    /// Touch hit testing uses this to give small controls a forgiving target
+    /// without changing their visual size or their layout box. Negative values
+    /// shrink the rectangle and stop at a zero size.
+    pub fn inflate(self, amount: f32) -> Self {
+        Self::new(
+            Point::new(self.origin.x - amount, self.origin.y - amount),
+            Size::new(
+                (self.size.width + amount * 2.0).max(0.0),
+                (self.size.height + amount * 2.0).max(0.0),
+            ),
         )
     }
 

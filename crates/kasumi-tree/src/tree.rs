@@ -16,6 +16,16 @@ use crate::node::{Node, NodeKind, Sense};
 const SCROLLBAR_THICKNESS: f32 = 12.0;
 const SCROLLBAR_MIN_THUMB: f32 = 32.0;
 
+/// Smallest comfortable touch target, in logical pixels. A fingertip is much
+/// larger than a cursor, so a press with touch input may land slightly outside
+/// a control and still be meant for it.
+pub const MIN_TOUCH_TARGET: f32 = 44.0;
+
+/// Upper bound on how far a touch target may grow beyond the laid-out rect.
+/// Without it a tiny 8 px icon would claim a 44 px square that overlaps its
+/// neighbours and steal their taps.
+const MAX_TOUCH_EXPANSION: f32 = 10.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScrollAxis {
     Horizontal,
@@ -35,15 +45,19 @@ pub enum ScrollKind {
     /// A keyboard or programmatic scroll. It accumulates on the pending target
     /// like a wheel so repeated presses do not discard distance.
     Keyboard,
+    /// A finger dragging the content. Applied immediately from the rendered
+    /// offset, like a precision touchpad, but distinguished so scroll views and
+    /// tests can tell direct manipulation from a wheel or trackpad stream.
+    Touch,
 }
 
 impl ScrollKind {
     fn smooth(self) -> bool {
-        !matches!(self, Self::Pixels)
+        !matches!(self, Self::Pixels | Self::Touch)
     }
 
     fn uses_current_offset(self) -> bool {
-        matches!(self, Self::Pixels)
+        matches!(self, Self::Pixels | Self::Touch)
     }
 }
 
@@ -525,6 +539,101 @@ impl Tree {
         self.hit_test_recursive(self.root, point, viewport, Vec2::ZERO, 0, true)
     }
 
+    /// Hit-tests for a touch press.
+    ///
+    /// An exact hit always wins. When the finger lands in a gap between
+    /// controls, the nearest interactive node whose rect inflated to a
+    /// comfortable touch target contains the point is used instead. The extra
+    /// area never escapes a clipping ancestor, so a finger cannot activate an
+    /// off-screen or scrolled-away row.
+    pub fn hit_test_touch(&self, point: Point) -> Option<Id> {
+        if let Some(id) = self.hit_test(point) {
+            return Some(id);
+        }
+        let viewport = Rect::new(Point::ZERO, self.viewport);
+        let mut best: Option<(Id, f32, usize)> = None;
+        self.touch_candidate(self.root, point, viewport, Vec2::ZERO, 0, &mut best);
+        best.map(|(id, _, _)| id)
+    }
+
+    fn touch_candidate(
+        &self,
+        node_id: NodeId,
+        point: Point,
+        clip: Rect,
+        offset: Vec2,
+        depth: usize,
+        best: &mut Option<(Id, f32, usize)>,
+    ) {
+        if depth > MAX_TREE_DEPTH {
+            return;
+        }
+        let Some(node) = self.arena.get(node_id) else {
+            return;
+        };
+        if node.style.hidden || node.visual.opacity() <= 0.001 {
+            return;
+        }
+        let rect = node.rect.translate(offset);
+        let clip = if node.style.clip {
+            clip.intersect(rect)
+        } else {
+            clip
+        };
+        if !clip.contains(point) {
+            return;
+        }
+        let child_offset = if node.style.scroll_x || node.style.scroll_y {
+            Vec2::new(
+                offset.x
+                    - if node.style.scroll_x {
+                        node.scroll.offset.x
+                    } else {
+                        0.0
+                    },
+                offset.y
+                    - if node.style.scroll_y {
+                        node.scroll.offset.y
+                    } else {
+                        0.0
+                    },
+            )
+        } else {
+            offset
+        };
+        for child in node.children.iter().rev() {
+            self.touch_candidate(*child, point, clip, child_offset, depth + 1, best);
+        }
+        if !node.sense.is_clickable() || !node.enabled {
+            return;
+        }
+        let smallest = rect.width().min(rect.height()).max(0.0);
+        let expansion = ((MIN_TOUCH_TARGET - smallest) * 0.5).clamp(0.0, MAX_TOUCH_EXPANSION);
+        if expansion <= 0.0 {
+            return;
+        }
+        let target = rect.inflate(expansion).intersect(clip);
+        if !target.contains(point) {
+            return;
+        }
+        // Distance from the finger to the control's actual rect: the closest
+        // control wins, and a deeper node wins an exact tie because it is the
+        // more specific target.
+        let dx = (rect.left() - point.x).max(point.x - rect.right()).max(0.0);
+        let dy = (rect.top() - point.y).max(point.y - rect.bottom()).max(0.0);
+        let distance = dx.hypot(dy);
+        let better = match best {
+            Some((_, best_distance, best_depth)) => {
+                distance < *best_distance - 0.05
+                    || ((distance - *best_distance).abs() <= 0.05 && depth >= *best_depth)
+            }
+            None => true,
+        };
+        if better {
+            *best = Some((node.id, distance, depth));
+        }
+    }
+
     fn hit_test_recursive(
         &self,
         node_id: NodeId,
@@ -770,6 +879,45 @@ impl Tree {
             None
         };
         vertical.or(horizontal)
+    }
+
+    /// Adds a scroll delta to an explicit container instead of routing it by
+    /// hit testing.
+    ///
+    /// Touch drags capture their container when the finger starts moving. If
+    /// the finger then passes over a nested scroll view, the drag must keep
+    /// scrolling the captured container rather than jumping to the child.
+    pub fn scroll_container_by(&mut self, id: Id, delta: Vec2, now: f64, kind: ScrollKind) -> bool {
+        let Some(node) = self.node_by_id_mut(id) else {
+            return false;
+        };
+        if !(node.style.scroll_x || node.style.scroll_y) {
+            return false;
+        }
+        node.scroll.clamp_to(node.rect.size);
+        let base = if kind.uses_current_offset() {
+            node.scroll.offset
+        } else {
+            node.scroll.target
+        };
+        let range = node.scroll.scroll_range(node.rect.size);
+        let destination = Point::new(
+            if node.style.scroll_x {
+                (base.x + delta.x).clamp(0.0, range.x)
+            } else {
+                base.x
+            },
+            if node.style.scroll_y {
+                (base.y + delta.y).clamp(0.0, range.y)
+            } else {
+                base.y
+            },
+        );
+        if destination == base {
+            return false;
+        }
+        node.scroll.scroll_to(now, destination, kind.smooth());
+        true
     }
 
     /// Adds a scroll delta to a specific container. Only axes enabled by its
@@ -1203,6 +1351,79 @@ mod tests {
         tree.get_mut(label).unwrap().rect = Rect::from_xywh(12.0, 12.0, 20.0, 16.0);
         assert_eq!(tree.hit_test(Point::new(20.0, 20.0)), Some(Id::from_raw(1)));
         assert_eq!(tree.hit_test(Point::new(99.0, 99.0)), None);
+    }
+
+    fn small_touch_target_tree() -> Tree {
+        let mut tree = Tree::new();
+        tree.begin_frame(Size::new(200.0, 200.0));
+        let button = tree.ensure(Id::from_raw(1), NodeKind::Button);
+        tree.set_sense(button, Sense::click());
+        tree.declare_child(tree.root(), button);
+        tree.end_frame();
+        let root = tree.root();
+        tree.get_mut(root).unwrap().rect = Rect::from_xywh(0.0, 0.0, 200.0, 200.0);
+        // A deliberately small 60×18 row.
+        tree.get_mut(button).unwrap().rect = Rect::from_xywh(20.0, 20.0, 60.0, 18.0);
+        tree
+    }
+
+    #[test]
+    fn touch_hit_test_widens_small_targets_but_mouse_stays_exact() {
+        let tree = small_touch_target_tree();
+        let button = Id::from_raw(1);
+        assert_eq!(tree.hit_test(Point::new(50.0, 30.0)), Some(button));
+        // Eight pixels below the row: outside the exact rect.
+        let near_miss = Point::new(50.0, 46.0);
+        assert_eq!(tree.hit_test(near_miss), None);
+        assert_eq!(tree.hit_test_touch(near_miss), Some(button));
+        // Far away, no expansion reaches.
+        assert_eq!(tree.hit_test_touch(Point::new(150.0, 150.0)), None);
+    }
+
+    #[test]
+    fn touch_targets_never_escape_a_clipping_ancestor() {
+        let mut tree = Tree::new();
+        tree.begin_frame(Size::new(200.0, 200.0));
+        let clip = tree.ensure(Id::from_raw(1), NodeKind::Container);
+        tree.declare_child(tree.root(), clip);
+        let button = tree.ensure(Id::from_raw(2), NodeKind::Button);
+        tree.set_sense(button, Sense::click());
+        tree.declare_child(clip, button);
+        tree.end_frame();
+        let root = tree.root();
+        tree.get_mut(root).unwrap().rect = Rect::from_xywh(0.0, 0.0, 200.0, 200.0);
+        tree.get_mut(clip).unwrap().rect = Rect::from_xywh(0.0, 0.0, 100.0, 100.0);
+        tree.get_mut(clip).unwrap().style.clip = true;
+        tree.get_mut(button).unwrap().rect = Rect::from_xywh(20.0, 90.0, 60.0, 18.0);
+        assert_eq!(
+            tree.hit_test_touch(Point::new(50.0, 30.0)),
+            None,
+            "a touch must not reach a control outside the clipped viewport"
+        );
+        // Inside the clip, the expansion still applies: 102 is 2 px below the
+        // 100 px boundary, but the clip preserves the point and the button's
+        // inflated target reaches it.
+        assert_eq!(tree.hit_test_touch(Point::new(50.0, 102.0)), None);
+    }
+
+    #[test]
+    fn touch_hit_test_never_grows_a_control_by_more_than_the_cap() {
+        let mut tree = Tree::new();
+        tree.begin_frame(Size::new(200.0, 200.0));
+        let dot = tree.ensure(Id::from_raw(1), NodeKind::Button);
+        tree.set_sense(dot, Sense::click());
+        tree.declare_child(tree.root(), dot);
+        tree.end_frame();
+        let root = tree.root();
+        tree.get_mut(root).unwrap().rect = Rect::from_xywh(0.0, 0.0, 200.0, 200.0);
+        tree.get_mut(dot).unwrap().rect = Rect::from_xywh(100.0, 100.0, 4.0, 4.0);
+        // A 4 px dot inflates to 24 px, not the full 44 px target: 10 px of
+        // expansion per side.
+        assert_eq!(
+            tree.hit_test_touch(Point::new(100.0, 113.0)),
+            Some(Id::from_raw(1))
+        );
+        assert_eq!(tree.hit_test_touch(Point::new(100.0, 115.0)), None);
     }
 
     #[test]

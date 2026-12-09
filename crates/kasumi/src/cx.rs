@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use kasumi_core::{Id, InputState, Key, Modifiers, Point};
+use kasumi_core::{GestureEvent, Id, InputState, Key, Modifiers, Point};
 use kasumi_paint::TextEngine;
 use kasumi_state::{ResourceStore, StateStore};
 use kasumi_tree::{ScrollbarGeometry, Tree};
@@ -12,6 +12,7 @@ use kasumi_tree::{ScrollbarGeometry, Tree};
 use crate::response::{Response, ResponseFlags};
 use crate::runtime::ClipboardAction;
 use crate::theme::Theme;
+use crate::touch::TouchState;
 use crate::window::{WindowAction, WindowInfo};
 
 #[derive(Debug, Clone)]
@@ -70,6 +71,12 @@ pub(crate) struct Cx {
     pub clipboard_target: Option<Id>,
     pub scroll_drag: Option<ScrollDrag>,
     pub last_click: Option<(Id, f64, u8)>,
+    /// Retained touch recognition: fingers, tap timers and fling momentum.
+    pub touch: TouchState,
+    /// Gestures recognized during this frame, visible to `Ui::gestures`.
+    pub gestures: Vec<GestureEvent>,
+    /// Last completed multi-tap this frame: target and tap count.
+    pub multi_tap: Option<(Id, u8)>,
     pub(crate) transitions: crate::transition::TransitionStore,
 }
 
@@ -97,6 +104,18 @@ impl Cx {
         }
         if self.context_clicked == Some(id) {
             flags.insert(ResponseFlags::CONTEXT_CLICKED);
+        }
+        let touch = self.input.pointer_kind == kasumi_core::PointerKind::Touch;
+        if touch
+            && (self.clicked == Some(id) || self.active == Some(id) || self.released == Some(id))
+        {
+            flags.insert(ResponseFlags::TOUCHED);
+        }
+        if self
+            .multi_tap
+            .is_some_and(|(target, count)| target == id && count >= 2)
+        {
+            flags.insert(ResponseFlags::MULTI_TAP);
         }
         if self
             .tree

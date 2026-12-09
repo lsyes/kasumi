@@ -102,8 +102,12 @@ so a newly appearing or resized control can be hit one frame late.
   application-managed `Ui::virtual_scroll` for variable-height rows.
 - Tween / spring animation, presence transitions and paint-time visual
   transforms; event-driven rendering keeps idle windows asleep.
+- Touch input: taps become clicks, drags scroll with fling momentum, a long
+  press opens context menus and two fingers report pinch / rotate / pan
+  gestures. Small controls accept fingertip near misses and touch never
+  reports hover.
 
-See [demo/examples/README.md](demo/examples/README.md) for the index of all 25
+See [demo/examples/README.md](demo/examples/README.md) for the index of all 26
 standalone examples. Each file is an independent binary and can be copied as a
 starting point.
 

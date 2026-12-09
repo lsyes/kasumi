@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use kasumi::{
@@ -20,12 +20,14 @@ use kasumi::{
     WindowRequest,
 };
 use kasumi_core::{
-    CursorIcon, InputEvent, InputState, Key, Modifiers, MouseButton, Point, Size, Vec2,
+    CursorIcon, GestureEvent, InputEvent, InputState, Key, Modifiers, MouseButton, Point,
+    PointerKind, Size, TouchPhase, Vec2,
 };
 use kasumi_paint::TextEngine;
 use winit::application::ApplicationHandler;
 use winit::event::{
-    ElementState, Ime, MouseButton as WinitMouseButton, MouseScrollDelta, WindowEvent,
+    ElementState, Ime, MouseButton as WinitMouseButton, MouseScrollDelta, Touch as WinitTouch,
+    TouchPhase as WinitTouchPhase, WindowEvent,
 };
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key as WinitKey, ModifiersState, NamedKey};
@@ -58,6 +60,29 @@ pub const RENDERER: &str = if cfg!(feature = "wgpu") {
 /// 40 px lines). Winit reports line deltas directly, so one notch becomes one
 /// Chromium wheel step in the layout's logical coordinate space.
 const WHEEL_PX_PER_LINE: f32 = 120.0;
+
+/// How long emulated mouse events are ignored after a touch sample. X11
+/// forwards both representations of the same finger, and the emulated pair
+/// arrives within a frame of the touch sample.
+const TOUCH_MOUSE_GUARD: Duration = Duration::from_millis(150);
+
+/// How close an emulated pointer event must be to the touch that produced it.
+const EMULATED_POINTER_SLOP: f32 = 4.0;
+
+/// Window during which pointer events that mirror a touch are dropped.
+#[derive(Debug, Clone, Copy)]
+struct MouseGuard {
+    until: Instant,
+    touched: Point,
+}
+
+impl MouseGuard {
+    fn matches(self, point: Point, now: Instant) -> bool {
+        now < self.until
+            && (point.x - self.touched.x).abs() <= EMULATED_POINTER_SLOP
+            && (point.y - self.touched.y).abs() <= EMULATED_POINTER_SLOP
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct WindowOptions {
@@ -254,6 +279,19 @@ struct WindowState {
     pending_events: Vec<InputEvent>,
     pointer: Point,
     pointer_inside: bool,
+    /// Which device last moved the pointer. A touch sample never hovers.
+    pointer_kind: PointerKind,
+    /// Deadline and position of a touch that may be followed by emulated mouse
+    /// events.
+    ///
+    /// X11 delivers a touch as both XInput2 touch samples and the server's
+    /// emulated pointer events. Without a guard a single tap would press,
+    /// release and click twice. Both the time and the position must match, so a
+    /// real mouse action right after a tap elsewhere still works.
+    mouse_guard: Option<MouseGuard>,
+    /// Whether the hardware cursor is hidden because a finger last drove the
+    /// pointer.
+    cursor_hidden: bool,
     modifiers: Modifiers,
     cursor: CursorIcon,
     next_frame_at: Option<Instant>,
@@ -288,6 +326,22 @@ impl WindowState {
 
     fn push(&mut self, event: InputEvent) {
         self.pending_events.push(event);
+    }
+
+    /// True when `point` looks like the emulated pointer of a recent touch
+    /// rather than an independent mouse action.
+    fn mouse_guarded_at(&self, point: Point) -> bool {
+        self.mouse_guard
+            .is_some_and(|guard| guard.matches(point, Instant::now()))
+    }
+
+    /// Hides the pointer glyph while a finger drives the UI and restores it as
+    /// soon as a real mouse moves again.
+    fn show_cursor(&mut self, hidden: bool) {
+        if self.cursor_hidden != hidden {
+            self.cursor_hidden = hidden;
+            self.gpu.window().set_cursor_visible(hidden);
+        }
     }
 }
 
@@ -437,6 +491,9 @@ impl<A: App> BackendApp<A> {
             pending_events: Vec::new(),
             pointer: Point::ZERO,
             pointer_inside: true,
+            pointer_kind: PointerKind::Mouse,
+            mouse_guard: None,
+            cursor_hidden: false,
             modifiers: Modifiers::default(),
             cursor: CursorIcon::Default,
             next_frame_at: None,
@@ -525,6 +582,7 @@ impl<A: App> BackendApp<A> {
             scale_factor: scale,
             pointer: state.pointer,
             pointer_inside: state.pointer_inside,
+            pointer_kind: state.pointer_kind,
             modifiers: state.modifiers,
             events: std::mem::take(&mut state.pending_events),
         };
@@ -586,6 +644,14 @@ impl<A: App> BackendApp<A> {
             return true;
         }
 
+        // A finger never shows a mouse cursor: there is no pointer glyph on a
+        // touch screen, and winit would otherwise leave a resize or text cursor
+        // stuck where the finger last touched.
+        let cursor = if state.cursor_hidden {
+            CursorIcon::Default
+        } else {
+            cursor
+        };
         if cursor != state.cursor {
             state.cursor = cursor;
             state.gpu.window().set_cursor(winit_cursor(cursor));
@@ -751,9 +817,17 @@ impl<A: App> BackendApp<A> {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let scale = state.gpu.scale_factor();
+                if state.mouse_guarded_at(Point::new(
+                    position.x as f32 / scale,
+                    position.y as f32 / scale,
+                )) {
+                    return true;
+                }
+                state.show_cursor(false);
                 let point = Point::new(position.x as f32 / scale, position.y as f32 / scale);
                 state.pointer = point;
                 state.pointer_inside = true;
+                state.pointer_kind = PointerKind::Mouse;
                 // A pointer move that stays inside the same hover target
                 // changes nothing on screen. Skipping the frame here keeps
                 // idle UI genuinely idle even when the compositor delivers a
@@ -765,6 +839,8 @@ impl<A: App> BackendApp<A> {
             }
             WindowEvent::CursorEntered { .. } => {
                 state.pointer_inside = true;
+                state.pointer_kind = PointerKind::Mouse;
+                state.show_cursor(false);
                 if state.hover_would_change(state.pointer, true) {
                     state.push(InputEvent::PointerMoved(state.pointer));
                     state.request_redraw();
@@ -783,6 +859,13 @@ impl<A: App> BackendApp<A> {
                 button,
                 ..
             } => {
+                if state.mouse_guarded_at(state.pointer) {
+                    return true;
+                }
+                // A real button press means a hover-capable device is in use
+                // again, even when the cursor has not moved since the last tap.
+                state.pointer_kind = PointerKind::Mouse;
+                state.show_cursor(false);
                 let button = mouse_button(button);
                 let event = match input_state {
                     ElementState::Pressed => InputEvent::PointerDown {
@@ -798,6 +881,10 @@ impl<A: App> BackendApp<A> {
                 state.request_redraw();
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                // A wheel or touchpad scroll means a hover-capable device is in
+                // use again, so hover reporting resumes for the next motion.
+                state.pointer_kind = PointerKind::Mouse;
+                state.show_cursor(false);
                 let scale = state.gpu.scale_factor();
                 let (delta, line_delta) = match delta {
                     MouseScrollDelta::LineDelta(x, y) => (
@@ -881,6 +968,43 @@ impl<A: App> BackendApp<A> {
             }
             WindowEvent::Ime(Ime::Preedit(text, cursor)) => {
                 state.push(InputEvent::ImePreedit { text, cursor });
+                state.request_redraw();
+            }
+            WindowEvent::Touch(touch) => {
+                if handle_touch(state, touch) {
+                    state.request_redraw();
+                }
+            }
+            WindowEvent::PinchGesture { delta, phase, .. } => {
+                let center = state.pointer;
+                if let Some(gesture) = pinch_gesture(center, delta, phase) {
+                    state.push(InputEvent::Gesture(gesture));
+                    state.request_redraw();
+                }
+            }
+            WindowEvent::RotationGesture { delta, .. } => {
+                let radians = (delta as f64).to_radians() as f32;
+                if radians.abs() > 0.0 {
+                    state.push(InputEvent::Gesture(GestureEvent::Rotate {
+                        center: state.pointer,
+                        delta: radians,
+                    }));
+                    state.request_redraw();
+                }
+            }
+            WindowEvent::DoubleTapGesture { .. } => {
+                state.push(InputEvent::Gesture(GestureEvent::Tap {
+                    position: state.pointer,
+                    count: 2,
+                }));
+                state.request_redraw();
+            }
+            WindowEvent::PanGesture { delta, .. } => {
+                state.push(InputEvent::Gesture(GestureEvent::Pan {
+                    position: state.pointer,
+                    delta: Vec2::new(delta.x, delta.y),
+                    fingers: 2,
+                }));
                 state.request_redraw();
             }
             WindowEvent::Focused(focused) => {
@@ -1009,6 +1133,64 @@ pub fn run<A: App + 'static>(app: A, options: WindowOptions) -> Result<()> {
     }
 }
 
+/// Translates one winit touch sample into the framework event stream.
+///
+/// Returns true when the frame needs to be redrawn. Touch samples also move
+/// the logical pointer, so a tap presses and releases the control under the
+/// finger exactly like a mouse click; hover is suppressed by the runtime for
+/// touch input.
+fn handle_touch(state: &mut WindowState, touch: WinitTouch) -> bool {
+    let scale = state.gpu.scale_factor().max(0.01);
+    let point = Point::new(
+        touch.location.x as f32 / scale,
+        touch.location.y as f32 / scale,
+    );
+    let phase = touch_phase(touch.phase);
+    state.pointer = point;
+    state.pointer_kind = PointerKind::Touch;
+    // Some platforms also deliver the touch as an emulated pointer. Ignore
+    // those for a moment so one tap cannot click twice.
+    state.mouse_guard = Some(MouseGuard {
+        until: Instant::now() + TOUCH_MOUSE_GUARD,
+        touched: point,
+    });
+    state.show_cursor(true);
+    if phase != TouchPhase::Cancelled {
+        state.pointer_inside = true;
+    }
+    state.push(InputEvent::Touch {
+        id: touch.id,
+        phase,
+        position: point,
+        force: touch.force.map(|force| force.normalized() as f32),
+    });
+    true
+}
+
+fn touch_phase(phase: WinitTouchPhase) -> TouchPhase {
+    match phase {
+        WinitTouchPhase::Started => TouchPhase::Started,
+        WinitTouchPhase::Moved => TouchPhase::Moved,
+        WinitTouchPhase::Ended => TouchPhase::Ended,
+        WinitTouchPhase::Cancelled => TouchPhase::Cancelled,
+    }
+}
+
+/// Converts an incremental platform pinch into the framework's gesture event.
+///
+/// winit reports a per-event magnification delta (positive means zoom in), not
+/// a scale factor, so the event is translated to a `scale` of `1 + delta`.
+/// Cancelled and started phases carry no meaningful magnitude.
+fn pinch_gesture(center: Point, delta: f64, phase: WinitTouchPhase) -> Option<GestureEvent> {
+    if phase == WinitTouchPhase::Cancelled || !delta.is_finite() || delta.abs() < 1e-4 {
+        return None;
+    }
+    Some(GestureEvent::Pinch {
+        center,
+        scale: (1.0 + delta) as f32,
+    })
+}
+
 fn mouse_button(button: WinitMouseButton) -> MouseButton {
     match button {
         WinitMouseButton::Left => MouseButton::Left,
@@ -1082,5 +1264,73 @@ fn winit_cursor(cursor: CursorIcon) -> WinitCursorIcon {
         CursorIcon::NotAllowed => WinitCursorIcon::NotAllowed,
         CursorIcon::ResizeHorizontal => WinitCursorIcon::EwResize,
         CursorIcon::ResizeVertical => WinitCursorIcon::NsResize,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_platform_touch_phase_has_a_framework_phase() {
+        assert_eq!(touch_phase(WinitTouchPhase::Started), TouchPhase::Started);
+        assert_eq!(touch_phase(WinitTouchPhase::Moved), TouchPhase::Moved);
+        assert_eq!(touch_phase(WinitTouchPhase::Ended), TouchPhase::Ended);
+        assert_eq!(
+            touch_phase(WinitTouchPhase::Cancelled),
+            TouchPhase::Cancelled
+        );
+    }
+
+    #[test]
+    fn a_pinch_delta_becomes_a_multiplicative_scale() {
+        let center = Point::new(120.0, 80.0);
+        let gesture = pinch_gesture(center, 0.25, WinitTouchPhase::Moved).expect("pinch");
+        match gesture {
+            GestureEvent::Pinch { center: at, scale } => {
+                assert_eq!(at, center);
+                assert!((scale - 1.25).abs() < 1e-5, "scale was {scale}");
+            }
+            other => panic!("expected a pinch, got {other:?}"),
+        }
+
+        let out = pinch_gesture(center, -0.1, WinitTouchPhase::Moved).expect("pinch out");
+        match out {
+            GestureEvent::Pinch { scale, .. } => assert!((scale - 0.9).abs() < 1e-5),
+            other => panic!("expected a pinch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_mouse_guard_only_swallows_events_that_mirror_a_touch() {
+        let now = Instant::now();
+        let touched = Point::new(120.0, 80.0);
+        let guard = MouseGuard {
+            until: now + TOUCH_MOUSE_GUARD,
+            touched,
+        };
+        assert!(
+            guard.matches(Point::new(121.0, 81.5), now),
+            "an emulated pointer at the touch position must be dropped"
+        );
+        assert!(
+            !guard.matches(Point::new(300.0, 80.0), now),
+            "a real mouse elsewhere must still work"
+        );
+        assert!(
+            !guard.matches(touched, now + TOUCH_MOUSE_GUARD),
+            "the guard must expire"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_or_empty_pinch_is_not_reported() {
+        let center = Point::ZERO;
+        assert_eq!(pinch_gesture(center, 0.5, WinitTouchPhase::Cancelled), None);
+        assert_eq!(pinch_gesture(center, 0.0, WinitTouchPhase::Moved), None);
+        assert_eq!(
+            pinch_gesture(center, f64::NAN, WinitTouchPhase::Moved),
+            None
+        );
     }
 }

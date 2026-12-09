@@ -429,6 +429,55 @@ instead of chaining the gesture into the page behind it, so scrolling a nested
 list cannot move the surrounding page. A nested viewport whose content fits has
 no scroll range and is skipped, leaving the page scrollable through it.
 
+#### Touch input
+
+Nothing in the widget layer is touch-specific: a finger press is delivered as an
+ordinary pointer press, so buttons, checkboxes, sliders, menus and text fields
+answer a tap without changes. The runtime adds the behavior a fingertip needs on
+top of that:
+
+```rust
+// Gestures cover the whole window and are reported once per frame.
+for gesture in ui.gestures() {
+    match *gesture {
+        GestureEvent::Pinch { scale, .. } => zoom.update(|z| *z = (*z * scale).clamp(0.5, 4.0)),
+        GestureEvent::Tap { count: 2, .. } => zoom.set(1.0),
+        GestureEvent::LongPress { position } => { /* or rely on a context menu */ }
+        _ => {}
+    }
+}
+
+// Response flags distinguish a finger from a mouse.
+let response = ui.add(Button::new("Save"));
+if response.touched() { /* enlarge chrome for touch */ }
+if response.multi_tap() { /* double or triple tap */ }
+
+// True while a finger is down or momentum is still scrolling.
+let scrolling = ui.touch_active();
+```
+
+What the runtime does with a finger:
+
+| Finger behavior | Result |
+|---|---|
+| tap | click at the finger position; small controls accept a near miss |
+| double / triple tap | `GestureEvent::Tap { count: 2 or 3 }` and `Response::multi_tap()` |
+| drag | scrolls the scroll view under the finger, then flings on release |
+| drag over a slider or splitter | the widget keeps the drag |
+| drag inside a text field | pans the text; a tap places the caret |
+| rest for 500 ms | context click plus `GestureEvent::LongPress` |
+| two fingers | `Pinch` / `Rotate` / pan; never a click |
+
+Three details matter when writing an application:
+
+- Touch never hovers. `Ui::input().pointer_kind` is `PointerKind::Touch` and no
+  hover target is reported, so hover-only affordances should have a pressed
+  state as well.
+- The drag slop is 8 logical pixels. Anything below it stays a tap, which is why
+  a slightly shaky tap does not scroll the page under it.
+- A tap that starts scrolling is cancelled rather than released, so a control
+  never reports `clicked` for a scroll that started on it.
+
 #### Search bar and search view
 
 `SearchBar` is the M3 pill-shaped field with the leading magnifier, an inline

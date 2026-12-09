@@ -9,13 +9,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kasumi_core::{
-    Align, CursorIcon, FlexDirection, Id, InputEvent, InputState, Key, Length, Modifiers,
-    MouseButton, Point, Size, Style, Vec2,
+    Align, CursorIcon, FlexDirection, GestureEvent, Id, InputEvent, InputState, Key, Length,
+    Modifiers, MouseButton, Point, PointerKind, Size, Style, TouchPhase, Vec2,
 };
 use kasumi_layout::{LayoutEngine, LayoutStats};
 use kasumi_paint::{InteractionState, PaintStats, TextEngine, cursor_for, paint};
 use kasumi_state::{ResourceWaker, StateStore};
-use kasumi_tree::{A11ySnapshot, NodeKind, TextEdit, TextInputState, TextMotion, Tree};
+use kasumi_tree::{
+    A11ySnapshot, NodeKind, ScrollAxis, ScrollKind, TextEdit, TextInputState, TextMotion, Tree,
+};
 
 use crate::cx::{Cx, KeyPress, ScrollDrag};
 use crate::theme::Theme;
@@ -142,6 +144,9 @@ impl Runtime {
                 clipboard_target: None,
                 scroll_drag: None,
                 last_click: None,
+                touch: crate::touch::TouchState::default(),
+                gestures: Vec::new(),
+                multi_tap: None,
                 transitions: crate::transition::TransitionStore::default(),
             },
             layout: LayoutEngine::new(),
@@ -161,6 +166,7 @@ impl Runtime {
         self.cx.clicked = None;
         self.cx.released = None;
         self.cx.context_clicked = None;
+        self.cx.multi_tap = None;
         self.cx.pending_menu_selection = None;
         // Tray events are *not* cleared here: the backend calls
         // `set_tray_state` immediately before this frame, which replaces the
@@ -183,6 +189,9 @@ impl Runtime {
         self.process_input(app);
         self.cx.input.events.clear();
         let now = self.cx.input.time;
+        if self.tick_touch(now, self.cx.delta_time as f64) {
+            self.cx.repaint = true;
+        }
         if self.cx.tree.tick_scroll(now) {
             self.cx.repaint = true;
             self.cx.animations_running = true;
@@ -256,9 +265,13 @@ impl Runtime {
         // the UI observes the new value.
         let state_repaint = self.cx.state.take_repaint();
         let resource_repaint = self.cx.resources.take_notified();
+        let touch_deadline = self.cx.touch.long_press_remaining(now);
         let next_frame_in =
             if self.cx.repaint || state_repaint || resource_repaint || self.cx.animations_running {
                 Some(Duration::ZERO)
+            } else if let Some(remaining) = touch_deadline {
+                // Sleep until the long-press timer is due instead of spinning.
+                Some(Duration::from_secs_f64(remaining.max(0.001)))
             } else {
                 None
             };
@@ -419,7 +432,7 @@ impl Runtime {
     /// True while a pointer drag is owned by a widget. Backends use this to
     /// forward every pointer move even when the hover target does not change.
     pub fn pointer_captured(&self) -> bool {
-        self.cx.active.is_some() || self.cx.scroll_drag.is_some()
+        self.cx.active.is_some() || self.cx.scroll_drag.is_some() || self.cx.touch.is_active()
     }
 
     /// Sets how many frames an untouched state value survives.
@@ -456,6 +469,28 @@ impl Runtime {
     /// The hover target from the last rendered frame.
     pub fn hovered(&self) -> Option<Id> {
         self.cx.hovered
+    }
+
+    /// Locates the touch target under `point`, widening small controls to a
+    /// comfortable fingertip size. Backends and tests use this to verify that a
+    /// near miss still lands on the control a user aimed at.
+    pub fn touch_hit_at(&self, point: Point) -> Option<Id> {
+        self.cx.tree.hit_test_touch(point)
+    }
+
+    /// Exact hit test without the touch-target expansion.
+    pub fn hit_at(&self, point: Point) -> Option<Id> {
+        self.cx.tree.hit_test(point)
+    }
+
+    /// True while a finger is down or touch momentum is still scrolling.
+    pub fn touch_active(&self) -> bool {
+        self.cx.touch.is_active()
+    }
+
+    /// Device that last drove the pointer.
+    pub fn pointer_kind(&self) -> PointerKind {
+        self.cx.input.pointer_kind
     }
 
     /// Hit-tests the current retained layout without running a frame. The
@@ -500,6 +535,7 @@ impl Runtime {
 
     fn process_input(&mut self, app: &mut dyn App) {
         let events = self.cx.input.take_events();
+        self.cx.gestures.clear();
         for event in events {
             match event {
                 InputEvent::PointerMoved(position) => {
@@ -529,125 +565,10 @@ impl Runtime {
                     }
                 }
                 InputEvent::PointerDown { position, button } => {
-                    self.cx.input.pointer = position;
-                    self.cx.input.pointer_inside = true;
-                    if button == MouseButton::Right {
-                        self.close_top_menu();
-                        let hit = self.cx.tree.hit_test(position);
-                        self.cx.context_clicked = hit;
-                        if let Some(id) = hit
-                            && self
-                                .cx
-                                .tree
-                                .node_by_id(id)
-                                .is_some_and(Self::accepts_text_input)
-                        {
-                            self.cx.focused = Some(id);
-                        }
-                        continue;
-                    }
-                    if button != MouseButton::Left {
-                        continue;
-                    }
-                    self.cx.pointer_down = true;
-                    self.cx.dragging = false;
-                    if let Some(geometry) = self.cx.tree.scrollbar_at(position) {
-                        self.cx.active = Some(geometry.container);
-                        self.cx.focused = Some(geometry.container);
-                        self.cx.scroll_drag = Some(ScrollDrag { geometry });
-                        self.cx
-                            .tree
-                            .drag_scrollbar(geometry, position, self.cx.input.time);
-                        self.cx.repaint = true;
-                        continue;
-                    }
-                    if self.dismiss_menu_on_press(position) {
-                        // The press only dismissed the menu. Consuming it keeps
-                        // the control underneath from also activating.
-                        self.cx.pointer_down = false;
-                        continue;
-                    }
-                    let hit = self.cx.tree.hit_test(position);
-                    self.cx.active = hit.filter(|id| {
-                        self.cx
-                            .tree
-                            .node_by_id(*id)
-                            .map(|node| node.sense.is_clickable())
-                            .unwrap_or(false)
-                    });
-                    if let Some(id) = hit
-                        && self
-                            .cx
-                            .tree
-                            .node_by_id(id)
-                            .map(|node| node.sense.is_focusable())
-                            .unwrap_or(false)
-                    {
-                        self.cx.focused = Some(id);
-                    } else {
-                        self.cx.focused = None;
-                    }
-                    if let Some(active) = self.cx.active
-                        && self
-                            .cx
-                            .tree
-                            .node_by_id(active)
-                            .is_some_and(Self::accepts_text_input)
-                    {
-                        let x = self.text_pointer_x(active, position);
-                        let y = self.text_pointer_y(active, position);
-                        let is_editor = self
-                            .cx
-                            .tree
-                            .node_by_id(active)
-                            .is_some_and(|node| node.kind == NodeKind::TextEditor);
-                        let count = match self.cx.last_click {
-                            Some((id, time, count))
-                                if id == active && self.cx.input.time - time < 0.35 =>
-                            {
-                                (count % 3) + 1
-                            }
-                            _ => 1,
-                        };
-                        self.cx.last_click = Some((active, self.cx.input.time, count));
-                        let edit = match count {
-                            2 => TextEdit::SelectWord { x, y },
-                            3 if is_editor => TextEdit::SelectLine { y },
-                            3 => TextEdit::SelectAll,
-                            _ => TextEdit::PointerDown {
-                                x,
-                                y,
-                                extend: self.cx.input.modifiers.shift,
-                            },
-                        };
-                        self.queue_text_edit_for(active, edit);
-                    }
+                    self.pointer_down(position, button);
                 }
                 InputEvent::PointerUp { position, button } => {
-                    self.cx.input.pointer = position;
-                    if button != MouseButton::Left {
-                        continue;
-                    }
-                    if let Some(active) = self.cx.active
-                        && self
-                            .cx
-                            .tree
-                            .node_by_id(active)
-                            .is_some_and(Self::accepts_text_input)
-                    {
-                        self.queue_text_edit_for(active, TextEdit::PointerUp);
-                    }
-                    self.cx.pointer_down = false;
-                    self.cx.dragging = false;
-                    self.cx.scroll_drag = None;
-                    let hit = self.cx.tree.hit_test(position);
-                    if let Some(active) = self.cx.active {
-                        if hit == Some(active) {
-                            self.cx.clicked = Some(active);
-                        }
-                        self.cx.released = Some(active);
-                    }
-                    self.cx.active = None;
+                    self.pointer_up(position, button);
                 }
                 InputEvent::PointerLeft => {
                     self.cx.input.pointer_inside = false;
@@ -655,6 +576,9 @@ impl Runtime {
                     if !self.cx.pointer_down {
                         self.cx.active = None;
                     }
+                }
+                InputEvent::PointerCancel => {
+                    self.cancel_pointer();
                 }
                 InputEvent::Scroll { delta, line_delta } => {
                     self.scroll_event(delta, line_delta, self.cx.input.time);
@@ -752,20 +676,566 @@ impl Runtime {
                         self.cx.pointer_down = false;
                         self.cx.dragging = false;
                         self.cx.hovered = None;
+                        self.cancel_touch();
                         self.close_top_menu();
                     }
+                }
+                InputEvent::Touch {
+                    id,
+                    phase,
+                    position,
+                    ..
+                } => {
+                    self.touch_event(id, phase, position);
+                }
+                InputEvent::Gesture(gesture) => {
+                    self.announce_gesture(gesture);
                 }
             }
         }
         self.cx.input.events.clear();
     }
 
+    /// Announces a gesture to the application through `Ui::gestures`.
+    fn announce_gesture(&mut self, gesture: GestureEvent) {
+        self.cx.gestures.push(gesture);
+        self.cx.repaint = true;
+    }
+
+    fn pointer_down(&mut self, position: Point, button: MouseButton) {
+        self.cx.input.pointer = position;
+        self.cx.input.pointer_inside = true;
+        if button == MouseButton::Right {
+            self.close_top_menu();
+            let hit = self.cx.tree.hit_test(position);
+            self.cx.context_clicked = hit;
+            if let Some(id) = hit
+                && self
+                    .cx
+                    .tree
+                    .node_by_id(id)
+                    .is_some_and(Self::accepts_text_input)
+            {
+                self.cx.focused = Some(id);
+            }
+            return;
+        }
+        if button != MouseButton::Left {
+            return;
+        }
+        self.cx.pointer_down = true;
+        self.cx.dragging = false;
+        if let Some(geometry) = self.cx.tree.scrollbar_at(position) {
+            self.cx.active = Some(geometry.container);
+            self.cx.focused = Some(geometry.container);
+            self.cx.scroll_drag = Some(ScrollDrag { geometry });
+            self.cx
+                .tree
+                .drag_scrollbar(geometry, position, self.cx.input.time);
+            self.cx.repaint = true;
+            return;
+        }
+        if self.dismiss_menu_on_press(position) {
+            // The press only dismissed the menu. Consuming it keeps the
+            // control underneath from also activating.
+            self.cx.pointer_down = false;
+            return;
+        }
+        // A fingertip is imprecise, so a touch press that lands in a gap may
+        // still be meant for a nearby control. Mouse presses stay exact.
+        let touch = self.cx.input.pointer_kind == PointerKind::Touch;
+        let hit = if touch {
+            self.cx.tree.hit_test_touch(position)
+        } else {
+            self.cx.tree.hit_test(position)
+        };
+        self.cx.active = hit.filter(|id| {
+            self.cx
+                .tree
+                .node_by_id(*id)
+                .map(|node| node.sense.is_clickable())
+                .unwrap_or(false)
+        });
+        if let Some(id) = hit
+            && self
+                .cx
+                .tree
+                .node_by_id(id)
+                .map(|node| node.sense.is_focusable())
+                .unwrap_or(false)
+        {
+            self.cx.focused = Some(id);
+        } else {
+            self.cx.focused = None;
+        }
+        // A touch press must not move the caret or start a selection yet: a
+        // finger that turns into a scroll would leave a stray selection. The
+        // edit is delivered once the finger lifts inside the tap slop.
+        if touch {
+            return;
+        }
+        self.queue_text_press_at(position);
+    }
+
+    /// Places the caret or starts a selection for the active text input at
+    /// `position`, honoring the click counter for double and triple clicks.
+    fn queue_text_press_at(&mut self, position: Point) {
+        let Some(active) = self.cx.active else {
+            return;
+        };
+        if !self
+            .cx
+            .tree
+            .node_by_id(active)
+            .is_some_and(Self::accepts_text_input)
+        {
+            return;
+        }
+        let x = self.text_pointer_x(active, position);
+        let y = self.text_pointer_y(active, position);
+        let is_editor = self
+            .cx
+            .tree
+            .node_by_id(active)
+            .is_some_and(|node| node.kind == NodeKind::TextEditor);
+        let count = match self.cx.last_click {
+            Some((id, time, count)) if id == active && self.cx.input.time - time < 0.35 => {
+                (count % 3) + 1
+            }
+            _ => 1,
+        };
+        self.cx.last_click = Some((active, self.cx.input.time, count));
+        let edit = match count {
+            2 => TextEdit::SelectWord { x, y },
+            3 if is_editor => TextEdit::SelectLine { y },
+            3 => TextEdit::SelectAll,
+            _ => TextEdit::PointerDown {
+                x,
+                y,
+                extend: self.cx.input.modifiers.shift,
+            },
+        };
+        self.queue_text_edit_for(active, edit);
+    }
+
+    fn pointer_up(&mut self, position: Point, button: MouseButton) {
+        self.cx.input.pointer = position;
+        if button != MouseButton::Left {
+            return;
+        }
+        if let Some(active) = self.cx.active
+            && self
+                .cx
+                .tree
+                .node_by_id(active)
+                .is_some_and(Self::accepts_text_input)
+        {
+            self.queue_text_edit_for(active, TextEdit::PointerUp);
+        }
+        self.cx.pointer_down = false;
+        self.cx.dragging = false;
+        self.cx.scroll_drag = None;
+        // A press that used a fingertip-sized target must also accept a release
+        // in that same target, otherwise a near-miss tap would press but never
+        // click.
+        let hit = if self.cx.input.pointer_kind == PointerKind::Touch {
+            self.cx.tree.hit_test_touch(position)
+        } else {
+            self.cx.tree.hit_test(position)
+        };
+        if let Some(active) = self.cx.active {
+            if hit == Some(active) {
+                self.cx.clicked = Some(active);
+            }
+            self.cx.released = Some(active);
+        }
+        self.cx.active = None;
+    }
+
+    /// Drops the pointer interaction without activating anything.
+    fn cancel_pointer(&mut self) {
+        if let Some(active) = self.cx.active
+            && self
+                .cx
+                .tree
+                .node_by_id(active)
+                .is_some_and(Self::accepts_text_input)
+        {
+            self.queue_text_edit_for(active, TextEdit::PointerUp);
+        }
+        self.cx.pointer_down = false;
+        self.cx.dragging = false;
+        self.cx.scroll_drag = None;
+        self.cx.active = None;
+        self.cx.clicked = None;
+        self.cx.released = None;
+    }
+
+    /// Forgets the current touch sequence, including its momentum.
+    fn cancel_touch(&mut self) {
+        self.cx.touch = crate::touch::TouchState::default();
+        self.cancel_pointer();
+    }
+
+    /// Feeds one raw touch sample into the recognizer.
+    ///
+    /// A finger only ever drives one consumer: either the widget under it (a
+    /// slider, a text selection, a splitter) or the scroll container behind it.
+    /// Releasing inside the tap slop becomes an ordinary click, which is why
+    /// every existing widget works under a finger without touch-specific code.
+    fn touch_event(&mut self, id: u64, phase: TouchPhase, position: Point) {
+        let now = self.cx.input.time;
+        self.cx.input.pointer_kind = PointerKind::Touch;
+        self.cx.input.pointer = position;
+        self.cx.input.pointer_inside = true;
+        match phase {
+            TouchPhase::Started => self.touch_started(id, position, now),
+            TouchPhase::Moved => self.touch_moved(id, position, now),
+            TouchPhase::Ended => self.touch_ended(id, position, now),
+            TouchPhase::Cancelled => self.touch_cancelled(id),
+        }
+        self.cx.input.events.clear();
+    }
+
+    fn touch_started(&mut self, id: u64, position: Point, now: f64) {
+        self.cx.touch.start_finger(id, position, now);
+        if self.cx.touch.finger_count() >= 2 {
+            // A second finger means pinching, panning or rotating, never a tap.
+            if self.cx.touch.pressing {
+                self.cancel_pointer();
+            }
+            self.cx.touch.pressing = false;
+            self.cx.touch.widget_drag = false;
+            self.cx.touch.scrolling = true;
+            self.cx.touch.saw_multi = true;
+            self.cx.touch.long_press_at = None;
+            self.cx.touch.break_tap_sequence();
+            self.scroll_stop_fling();
+            if self.cx.touch.pan_anchor.is_none() {
+                self.cx.touch.pan_anchor = self.cx.touch.scroll_anchor;
+            }
+            let mut ids = self.cx.touch.fingers.keys().copied();
+            if let (Some(a), Some(b)) = (ids.next(), ids.next())
+                && let (Some(first), Some(second)) = (
+                    self.cx.touch.fingers.get(&a).copied(),
+                    self.cx.touch.fingers.get(&b).copied(),
+                )
+            {
+                self.cx.touch.multi = Some(crate::touch::MultiTouch::new(
+                    first.position,
+                    second.position,
+                ));
+            }
+            return;
+        }
+        // The first finger starts a candidate press. The press is delivered to
+        // widgets immediately so a tap lights up a button on touch-down, while
+        // a movement past the slop cancels it and switches to scrolling.
+        self.cx.touch.pressing = true;
+        self.cx.touch.scrolling = false;
+        self.cx.touch.long_pressed = false;
+        self.pointer_down(position, MouseButton::Left);
+        self.cx.touch.scroll_anchor = self.cx.tree.scrollable_at(position, ScrollAxis::Vertical);
+        if self.cx.touch.scroll_anchor.is_none() {
+            self.cx.touch.scroll_anchor =
+                self.cx.tree.scrollable_at(position, ScrollAxis::Horizontal);
+        }
+        self.cx.touch.pan_anchor = self.cx.touch.scroll_anchor;
+        // A widget that handles drags itself must not also scroll the page.
+        // Text inputs are the exception: a finger drag inside them pans the
+        // text instead of selecting, which is the platform convention on every
+        // touch device. Selection happens through the caret placed by a tap.
+        self.cx.touch.widget_drag = self.cx.active.is_some_and(|active| {
+            self.cx
+                .tree
+                .node_by_id(active)
+                .is_some_and(|node| node.sense.is_draggable() && !Self::accepts_text_input(node))
+        });
+    }
+
+    fn touch_moved(&mut self, id: u64, position: Point, now: f64) {
+        let previous = self.cx.touch.fingers.get(&id).map(|finger| finger.position);
+        let Some(finger) = self.cx.touch.update_finger(id, position, now) else {
+            return;
+        };
+        if self.cx.touch.finger_count() >= 2 {
+            self.multi_touch_moved();
+            return;
+        }
+        if self.cx.touch.primary != Some(id) {
+            return;
+        }
+        let delta = previous
+            .map(|previous| Vec2::new(position.x - previous.x, position.y - previous.y))
+            .unwrap_or(Vec2::ZERO);
+        if finger.travel <= crate::touch::DRAG_SLOP {
+            return;
+        }
+        self.cx.touch.long_press_at = None;
+        // Every one-finger drag is reported, including a drag a widget owns, so
+        // an application can pan a canvas while a slider still gets its own
+        // drag.
+        self.announce_gesture(GestureEvent::Pan {
+            position,
+            delta,
+            fingers: 1,
+        });
+        if self.cx.touch.widget_drag {
+            self.cx.input.pointer = position;
+            self.cx.dragging = true;
+            if let Some(active) = self.cx.active
+                && self
+                    .cx
+                    .tree
+                    .node_by_id(active)
+                    .is_some_and(Self::accepts_text_input)
+            {
+                let x = self.text_pointer_x(active, position);
+                let y = self.text_pointer_y(active, position);
+                self.queue_text_edit_for(active, TextEdit::PointerDrag { x, y });
+            }
+            self.cx.repaint = true;
+            return;
+        }
+        if !self.cx.touch.scrolling {
+            // The press turned into a scroll: it must not click on release.
+            self.cx.touch.scrolling = true;
+            self.cancel_pointer();
+            self.cx.touch.break_tap_sequence();
+            self.scroll_stop_fling();
+            // The movement that crossed the slop is consumed by recognition so
+            // the content does not jump by the slop distance.
+            return;
+        }
+        self.touch_scroll(self.cx.touch.pan_anchor, delta, now);
+    }
+
+    fn multi_touch_moved(&mut self) {
+        let mut ids = self.cx.touch.fingers.keys().copied();
+        let (Some(a), Some(b)) = (ids.next(), ids.next()) else {
+            return;
+        };
+        let (Some(first), Some(second)) = (
+            self.cx.touch.fingers.get(&a).copied(),
+            self.cx.touch.fingers.get(&b).copied(),
+        ) else {
+            return;
+        };
+        let step = self
+            .cx
+            .touch
+            .multi
+            .get_or_insert_with(|| crate::touch::MultiTouch::new(first.position, second.position))
+            .update(first.position, second.position);
+        if let Some(gesture) = step.gesture {
+            self.announce_gesture(gesture);
+        }
+        if step.delta != Vec2::ZERO {
+            self.announce_gesture(GestureEvent::Pan {
+                position: step.center,
+                delta: step.delta,
+                fingers: 2,
+            });
+            self.touch_scroll(self.cx.touch.pan_anchor, step.delta, self.cx.input.time);
+        }
+    }
+
+    /// Applies finger movement to a scroll container. Content follows the
+    /// finger, so the scroll offset moves in the opposite direction.
+    fn touch_scroll(&mut self, anchor: Option<Id>, finger_delta: Vec2, now: f64) {
+        if finger_delta == Vec2::ZERO {
+            return;
+        }
+        self.scroll_container_by(anchor, Vec2::new(-finger_delta.x, -finger_delta.y), now);
+    }
+
+    /// Adds a scroll delta, already in content space, to a captured container.
+    fn scroll_container_by(&mut self, anchor: Option<Id>, delta: Vec2, now: f64) {
+        let Some(anchor) = anchor else {
+            return;
+        };
+        if delta == Vec2::ZERO {
+            return;
+        }
+        if self
+            .cx
+            .tree
+            .scroll_container_by(anchor, delta, now, ScrollKind::Touch)
+        {
+            self.cx.repaint = true;
+        }
+    }
+
+    fn touch_ended(&mut self, id: u64, position: Point, now: f64) {
+        let Some(finger) = self.cx.touch.remove_finger(id) else {
+            return;
+        };
+        if self.cx.touch.finger_count() >= 2 {
+            self.multi_touch_moved();
+            return;
+        }
+        if self.cx.touch.primary != Some(id) && !self.cx.touch.fingers.is_empty() {
+            // A secondary finger lifted; the primary still owns the pointer.
+            return;
+        }
+        if self.cx.touch.fingers.is_empty() {
+            self.cx.touch.multi = None;
+        }
+        if self.cx.touch.saw_multi {
+            // A two-finger gesture never clicks and never flings.
+            self.cx.touch.pressing = false;
+        } else if self.cx.touch.scrolling {
+            // A scroll cancelled the press when it started; only momentum is
+            // left to decide.
+            self.start_fling(now);
+        } else if self.cx.touch.pressing && finger.travel <= crate::touch::TAP_SLOP {
+            self.tap(position, now);
+        } else if self.cx.touch.pressing {
+            // A widget-owned drag (slider, splitter) still holds the synthetic
+            // press; release it so the widget sees the end of its drag.
+            self.cx.touch.pressing = false;
+            self.pointer_up(position, MouseButton::Left);
+        }
+        self.cx.touch.reset_sequence();
+        self.cx.pointer_down = false;
+        self.cx.dragging = false;
+    }
+
+    /// Completes a tap: delivers the synthetic click and reports the gesture.
+    fn tap(&mut self, position: Point, now: f64) {
+        self.cx.input.pointer = position;
+        self.cx.input.pointer_inside = true;
+        // The press was delivered on touch-down, so a text input is already
+        // active and focused; place the caret for a single tap.
+        let active = self.cx.active;
+        if let Some(active) = active
+            && self
+                .cx
+                .tree
+                .node_by_id(active)
+                .is_some_and(Self::accepts_text_input)
+        {
+            let count = self.cx.touch.record_tap(position, now);
+            let x = self.text_pointer_x(active, position);
+            let y = self.text_pointer_y(active, position);
+            let is_editor = self
+                .cx
+                .tree
+                .node_by_id(active)
+                .is_some_and(|node| node.kind == NodeKind::TextEditor);
+            self.cx.last_click = Some((active, now, count));
+            let edit = match count {
+                2 => TextEdit::SelectWord { x, y },
+                3 if is_editor => TextEdit::SelectLine { y },
+                3 => TextEdit::SelectAll,
+                _ => TextEdit::PointerDown {
+                    x,
+                    y,
+                    extend: false,
+                },
+            };
+            self.queue_text_edit_for(active, edit);
+            self.queue_text_edit_for(active, TextEdit::PointerUp);
+        } else {
+            self.cx.touch.record_tap(position, now);
+        }
+        let hit = self.cx.active;
+        self.pointer_up(position, MouseButton::Left);
+        let count = self.cx.touch.last_tap.map(|tap| tap.count).unwrap_or(1);
+        if count >= 2
+            && let Some(target) = hit
+        {
+            self.cx.multi_tap = Some((target, count));
+        }
+        self.announce_gesture(GestureEvent::Tap { position, count });
+    }
+
+    fn start_fling(&mut self, now: f64) {
+        if self.cx.touch.pan_anchor.is_none() {
+            return;
+        }
+        let velocity = self.cx.touch.release_velocity(now);
+        if velocity == Vec2::ZERO {
+            return;
+        }
+        // Content follows the finger, so momentum scrolls opposite to it.
+        self.cx.touch.fling = Some(crate::touch::Fling {
+            velocity: Vec2::new(-velocity.x, -velocity.y),
+        });
+        self.cx.repaint = true;
+        self.cx.animations_running = true;
+    }
+
+    fn touch_cancelled(&mut self, id: u64) {
+        self.cx.touch.remove_finger(id);
+        if self.cx.touch.fingers.is_empty() {
+            self.cancel_touch();
+        }
+    }
+
+    /// Advances the long-press timer and touch momentum. Returns true when the
+    /// frame loop must run again.
+    fn tick_touch(&mut self, now: f64, dt: f64) -> bool {
+        let mut running = false;
+        let primary = self
+            .cx
+            .touch
+            .primary
+            .and_then(|id| self.cx.touch.fingers.get(&id))
+            .copied();
+        if let Some(finger) = primary {
+            let stationary = finger.travel <= crate::touch::TAP_SLOP;
+            if stationary
+                && !self.cx.touch.scrolling
+                && !self.cx.touch.long_pressed
+                && self.cx.touch.long_press_at.is_some_and(|at| now >= at)
+            {
+                self.cx.touch.long_pressed = true;
+                self.cx.touch.long_press_at = None;
+                // A long press is the touch equivalent of a right click, so
+                // existing context menus open under a finger. The press itself
+                // is cancelled so releasing later does not also click.
+                let hit = self.cx.tree.hit_test_touch(finger.position);
+                self.close_top_menu();
+                self.cx.context_clicked = hit;
+                self.cancel_pointer();
+                self.cx.touch.pressing = false;
+                self.cx.touch.scrolling = true;
+                self.cx.touch.break_tap_sequence();
+                self.announce_gesture(GestureEvent::LongPress {
+                    position: finger.position,
+                });
+                running = true;
+            }
+        }
+        if let Some(mut fling) = self.cx.touch.fling {
+            match fling.step(dt) {
+                Some(delta) => {
+                    self.cx.touch.fling = Some(fling);
+                    // `Fling::velocity` is already in content space.
+                    self.scroll_container_by(self.cx.touch.pan_anchor, delta, now);
+                    self.cx.repaint = true;
+                    running = true;
+                }
+                None => {
+                    self.cx.touch.fling = None;
+                }
+            }
+        }
+        running
+    }
+
+    /// Clears momentum so a new gesture does not fight the old one.
+    fn scroll_stop_fling(&mut self) {
+        self.cx.touch.fling = None;
+    }
+
     fn scroll_event(&mut self, delta: Vec2, line_delta: Option<Vec2>, time: f64) {
         let pointer = self.cx.input.pointer;
         let kind = if line_delta.is_some() {
-            kasumi_tree::ScrollKind::MouseWheel
+            ScrollKind::MouseWheel
         } else {
-            kasumi_tree::ScrollKind::Pixels
+            ScrollKind::Pixels
         };
         let scrolled = self
             .cx
@@ -1150,7 +1620,11 @@ impl Runtime {
     }
 
     fn recompute_hover(&mut self) {
-        if !self.cx.input.pointer_inside {
+        self.cx.touch.last_pointer = self.cx.input.pointer_kind;
+        // A touch device has no hover state. Highlighting whatever sits under
+        // the last finger position after the finger lifts would leave a stale
+        // "hovered" control behind, so touch input reports no hover target.
+        if !self.cx.input.pointer_inside || self.cx.input.pointer_kind == PointerKind::Touch {
             self.cx.hovered = None;
             return;
         }
@@ -1201,6 +1675,7 @@ pub fn input_state(viewport: Size, time: f64, pointer: Point) -> InputState {
         scale_factor: 1.0,
         pointer,
         pointer_inside: true,
+        pointer_kind: PointerKind::Mouse,
         modifiers: Modifiers::default(),
         events: Vec::new(),
     }
@@ -5477,5 +5952,646 @@ mod text_editor_tests {
         runtime.frame(&mut app, input.clone());
         assert_ne!(app.value, before, "ArrowLeft + text must edit the document");
         assert!(app.value.contains('Q'));
+    }
+}
+
+#[cfg(test)]
+mod touch_tests {
+    use super::*;
+
+    fn texts() -> Arc<TextEngine> {
+        Arc::new(TextEngine::new())
+    }
+
+    /// An app with a button, a scrollable list and a log of the gestures the
+    /// runtime recognized this frame.
+    struct TouchApp {
+        clicks: usize,
+        taps: Vec<(u8, Point)>,
+        long_presses: usize,
+        pinch: f32,
+        scroll_offset: Point,
+    }
+
+    impl App for TouchApp {
+        fn view(&mut self, ui: &mut Ui) {
+            let count = ui.state(|| 0u32);
+            for gesture in ui.gestures() {
+                match *gesture {
+                    GestureEvent::Tap { position, count } => self.taps.push((count, position)),
+                    GestureEvent::LongPress { .. } => self.long_presses += 1,
+                    GestureEvent::Pinch { scale, .. } => self.pinch *= scale,
+                    _ => {}
+                }
+            }
+            ui.column(|ui| {
+                ui.size_full();
+                let response = ui.add(crate::Button::new("increment").min_width(120.0));
+                if response.clicked() {
+                    self.clicks += 1;
+                    count.update(|value| *value += 1);
+                }
+                let scrolled = ui.scroll(crate::ScrollView::vertical().grow(1.0), |ui| {
+                    ui.column(|ui| {
+                        ui.gap(4.0);
+                        for row in 0..40 {
+                            ui.label(format!("row {row}"));
+                        }
+                    });
+                });
+                self.scroll_offset = scrolled.scroll_offset();
+            });
+        }
+    }
+
+    impl TouchApp {
+        fn new() -> Self {
+            Self {
+                clicks: 0,
+                taps: Vec::new(),
+                long_presses: 0,
+                pinch: 1.0,
+                scroll_offset: Point::ZERO,
+            }
+        }
+    }
+
+    fn input_at(time: f64, pointer: Point) -> InputState {
+        InputState {
+            pointer_kind: PointerKind::Touch,
+            ..input_state(Size::new(400.0, 300.0), time, pointer)
+        }
+    }
+
+    fn touch(id: u64, phase: TouchPhase, position: Point) -> InputEvent {
+        InputEvent::Touch {
+            id,
+            phase,
+            position,
+            force: None,
+        }
+    }
+
+    fn button_center(runtime: &Runtime) -> Point {
+        runtime
+            .a11y_snapshot()
+            .nodes
+            .into_iter()
+            .find(|node| node.role == kasumi_tree::Role::Button)
+            .map(|node| node.bounds.center())
+            .expect("button missing")
+    }
+
+    fn mounted(app: &mut TouchApp) -> Runtime {
+        let mut runtime = Runtime::new(texts(), Size::new(400.0, 300.0), Theme::default());
+        runtime.frame(app, input_state(Size::new(400.0, 300.0), 0.0, Point::ZERO));
+        runtime
+    }
+
+    #[test]
+    fn a_tap_clicks_a_button_and_reports_the_gesture() {
+        let mut app = TouchApp::new();
+        let mut runtime = mounted(&mut app);
+        let point = button_center(&runtime);
+
+        let mut input = input_at(0.1, point);
+        input.events = vec![touch(1, TouchPhase::Started, point)];
+        runtime.frame(&mut app, input);
+
+        let mut input = input_at(0.16, point);
+        input.events = vec![touch(1, TouchPhase::Ended, point)];
+        runtime.frame(&mut app, input);
+
+        assert_eq!(
+            app.clicks, 1,
+            "a tap must click the control under the finger"
+        );
+        assert_eq!(app.taps.len(), 1);
+        assert_eq!(
+            app.taps[0].0, 1,
+            "the first tap of a sequence counts as one"
+        );
+    }
+
+    /// A deliberately undersized control: a 60×18 clickable row.
+    struct SmallTargetApp {
+        clicks: usize,
+    }
+
+    impl App for SmallTargetApp {
+        fn view(&mut self, ui: &mut Ui) {
+            ui.column(|ui| {
+                ui.size_full().padding(40.0);
+                let tiny = ui.row(|ui| {
+                    ui.clickable();
+                    ui.width(60.0).height(18.0);
+                    ui.label("tiny");
+                });
+                if tiny.clicked() {
+                    self.clicks += 1;
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_touch_near_a_small_control_still_hits_it() {
+        let mut app = SmallTargetApp { clicks: 0 };
+        let mut runtime = Runtime::new(texts(), Size::new(400.0, 300.0), Theme::default());
+        runtime.frame(
+            &mut app,
+            input_state(Size::new(400.0, 300.0), 0.0, Point::ZERO),
+        );
+        let row = runtime
+            .a11y_snapshot()
+            .nodes
+            .into_iter()
+            .find(|node| node.label.as_deref() == Some("tiny"))
+            .map(|node| node.bounds)
+            .expect("tiny label missing");
+        // Eight pixels below the 18 px row: outside the exact rect, inside the
+        // inflated fingertip target.
+        let point = Point::new(row.center().x, row.bottom() + 8.0);
+        assert_eq!(
+            runtime.hit_at(point),
+            None,
+            "the near miss must be outside the exact hit area"
+        );
+        assert_eq!(
+            runtime.touch_hit_at(point),
+            runtime.hit_at(row.center()),
+            "the near miss must resolve to the same control as a direct hit"
+        );
+
+        let mut input = input_at(0.2, point);
+        input.events = vec![touch(1, TouchPhase::Started, point)];
+        runtime.frame(&mut app, input);
+        let mut input = input_at(0.3, point);
+        input.events = vec![touch(1, TouchPhase::Ended, point)];
+        runtime.frame(&mut app, input);
+        assert_eq!(app.clicks, 1, "the fingertip near-miss must activate");
+
+        // A mouse press at the same point does not activate: the expansion is
+        // touch-only, so pointer precision is unchanged.
+        let mut input = input_state(Size::new(400.0, 300.0), 0.4, point);
+        let point = Point::new(row.center().x, row.bottom() + 8.0);
+        input.events = vec![
+            InputEvent::PointerDown {
+                position: point,
+                button: MouseButton::Left,
+            },
+            InputEvent::PointerUp {
+                position: point,
+                button: MouseButton::Left,
+            },
+        ];
+        runtime.frame(&mut app, input);
+        assert_eq!(app.clicks, 1, "a mouse press stays exact");
+    }
+
+    #[test]
+    fn dragging_a_finger_scrolls_instead_of_clicking() {
+        let mut app = TouchApp::new();
+        let mut runtime = mounted(&mut app);
+        let start = Point::new(200.0, 240.0);
+
+        let mut input = input_at(0.1, start);
+        input.events = vec![touch(1, TouchPhase::Started, start)];
+        runtime.frame(&mut app, input);
+
+        let mut previous = start;
+        for step in 1..=6 {
+            let point = Point::new(start.x, start.y - step as f32 * 12.0);
+            let mut input = input_at(0.1 + step as f64 * 0.016, point);
+            input.events = vec![touch(1, TouchPhase::Moved, point)];
+            runtime.frame(&mut app, input);
+            previous = point;
+        }
+
+        let mut input = input_at(0.3, previous);
+        input.events = vec![touch(1, TouchPhase::Ended, previous)];
+        runtime.frame(&mut app, input);
+
+        assert_eq!(app.clicks, 0, "a scroll must not activate a control");
+        assert!(
+            app.scroll_offset.y > 0.0,
+            "dragging up must scroll the list down, offset was {:?}",
+            app.scroll_offset
+        );
+        assert!(
+            app.taps.is_empty(),
+            "a scroll must not be reported as a tap"
+        );
+    }
+
+    #[test]
+    fn a_double_tap_reports_two_and_sets_the_response_flag() {
+        let mut app = TouchApp::new();
+        let mut runtime = mounted(&mut app);
+        let point = button_center(&runtime);
+
+        for time in [0.10, 0.20] {
+            let mut input = input_at(time, point);
+            input.events = vec![touch(1, TouchPhase::Started, point)];
+            runtime.frame(&mut app, input);
+            let mut input = input_at(time + 0.02, point);
+            input.events = vec![touch(1, TouchPhase::Ended, point)];
+            runtime.frame(&mut app, input);
+        }
+
+        assert_eq!(app.clicks, 2);
+        assert_eq!(app.taps.last().map(|tap| tap.0), Some(2));
+    }
+
+    #[test]
+    fn a_long_press_opens_a_context_click_and_is_not_a_tap() {
+        let mut app = TouchApp::new();
+        let mut runtime = mounted(&mut app);
+        let point = button_center(&runtime);
+
+        let mut input = input_at(0.1, point);
+        input.events = vec![touch(1, TouchPhase::Started, point)];
+        runtime.frame(&mut app, input);
+
+        let input = input_at(0.7, point);
+        runtime.frame(&mut app, input);
+        assert_eq!(app.long_presses, 1);
+
+        let mut input = input_at(0.8, point);
+        input.events = vec![touch(1, TouchPhase::Ended, point)];
+        runtime.frame(&mut app, input);
+
+        assert_eq!(app.clicks, 0, "a long press must not also click");
+        assert!(app.taps.is_empty(), "a long press is not a tap");
+    }
+
+    #[test]
+    fn a_slider_keeps_its_own_drag_under_a_finger() {
+        struct SliderApp {
+            value: f32,
+            at_start: f32,
+        }
+
+        impl App for SliderApp {
+            fn view(&mut self, ui: &mut Ui) {
+                let value = ui.state(|| 0.0f32);
+                ui.column(|ui| {
+                    ui.size_full().padding(40.0);
+                    ui.add(crate::Slider::new(&value, 0.0, 100.0).width(240.0));
+                });
+                self.value = value.get();
+                let _ = self.at_start;
+            }
+        }
+
+        let mut app = SliderApp {
+            value: 0.0,
+            at_start: 0.0,
+        };
+        let mut runtime = Runtime::new(texts(), Size::new(400.0, 300.0), Theme::default());
+        runtime.frame(
+            &mut app,
+            input_state(Size::new(400.0, 300.0), 0.0, Point::ZERO),
+        );
+        let slider = runtime
+            .cx
+            .tree
+            .iter()
+            .find(|(_, node)| node.kind == NodeKind::Slider)
+            .map(|(_, node)| node.rect)
+            .expect("slider missing");
+        let start = Point::new(slider.left() + 20.0, slider.center().y);
+
+        let mut input = input_at(0.1, start);
+        input.events = vec![touch(1, TouchPhase::Started, start)];
+        runtime.frame(&mut app, input);
+        assert!(
+            runtime.touch_active(),
+            "the slider press must be tracked as a finger"
+        );
+
+        // Drag along the track without leaving it.
+        let mut point = start;
+        for step in 1..=6 {
+            point = Point::new(start.x + step as f32 * 30.0, start.y);
+            let mut input = input_at(0.1 + step as f64 * 0.016, point);
+            input.events = vec![touch(1, TouchPhase::Moved, point)];
+            runtime.frame(&mut app, input);
+        }
+        assert!(
+            app.value > 40.0,
+            "dragging the slider handle must set its value, got {}",
+            app.value
+        );
+
+        let mut input = input_at(0.3, point);
+        input.events = vec![touch(1, TouchPhase::Ended, point)];
+        runtime.frame(&mut app, input);
+        assert!(
+            runtime.hovered().is_none(),
+            "touch must not leave a hover target behind"
+        );
+    }
+
+    #[test]
+    fn tapping_a_text_field_places_the_caret_and_dragging_pans_it() {
+        struct FieldApp {
+            value: String,
+            caret: usize,
+            anchor: usize,
+            scroll_y: f32,
+        }
+
+        impl App for FieldApp {
+            fn view(&mut self, ui: &mut Ui) {
+                let value = ui.state(|| "line one\nline two\nline three\n".repeat(6));
+                ui.column(|ui| {
+                    ui.size_full().padding(20.0);
+                    let (_, status) = ui.add(crate::TextEditor::new(&value).height(120.0));
+                    self.caret = status.byte;
+                    self.anchor = status
+                        .selection
+                        .map(|(start, _)| start)
+                        .unwrap_or(status.byte);
+                });
+                self.value = value.get();
+                if let Some(node) = ui
+                    .cx
+                    .tree
+                    .iter()
+                    .find(|(_, node)| node.kind == NodeKind::TextEditor)
+                    && let Some(input) = node.1.text_input.as_ref()
+                {
+                    self.scroll_y = input.scroll_y;
+                }
+            }
+        }
+
+        let mut app = FieldApp {
+            value: String::new(),
+            caret: 0,
+            anchor: 0,
+            scroll_y: 0.0,
+        };
+        let mut runtime = Runtime::new(texts(), Size::new(400.0, 300.0), Theme::default());
+        runtime.frame(
+            &mut app,
+            input_state(Size::new(400.0, 300.0), 0.0, Point::ZERO),
+        );
+        let editor = runtime
+            .cx
+            .tree
+            .iter()
+            .find(|(_, node)| node.kind == NodeKind::TextEditor)
+            .map(|(_, node)| node.rect)
+            .expect("editor missing");
+        let point = Point::new(editor.left() + 80.0, editor.top() + 30.0);
+
+        let mut input = input_at(0.1, point);
+        input.events = vec![touch(1, TouchPhase::Started, point)];
+        runtime.frame(&mut app, input);
+        assert!(
+            app.anchor == 0 && app.caret == 0,
+            "a touch-down must defer the caret until the finger lifts"
+        );
+
+        let mut input = input_at(0.15, point);
+        input.events = vec![touch(1, TouchPhase::Ended, point)];
+        runtime.frame(&mut app, input);
+        assert!(
+            app.caret > 0,
+            "tapping must place the caret, caret was {}",
+            app.caret
+        );
+
+        // A drag inside the editor pans the text instead of selecting.
+        let start = Point::new(editor.center().x, editor.bottom() - 30.0);
+        let mut input = input_at(0.4, start);
+        input.events = vec![touch(1, TouchPhase::Started, start)];
+        runtime.frame(&mut app, input);
+        for step in 1..=6 {
+            let p = Point::new(start.x, start.y - step as f32 * 14.0);
+            let mut input = input_at(0.4 + step as f64 * 0.016, p);
+            input.events = vec![touch(1, TouchPhase::Moved, p)];
+            runtime.frame(&mut app, input);
+        }
+        let mut input = input_at(0.6, Point::new(start.x, start.y - 84.0));
+        input.events = vec![touch(
+            1,
+            TouchPhase::Ended,
+            Point::new(start.x, start.y - 84.0),
+        )];
+        runtime.frame(&mut app, input);
+        assert!(
+            app.scroll_y > 0.0,
+            "a finger drag must pan the editor, scroll_y was {}",
+            app.scroll_y
+        );
+    }
+
+    #[test]
+    fn a_cancelled_touch_produces_no_click() {
+        let mut app = TouchApp::new();
+        let mut runtime = mounted(&mut app);
+        let point = button_center(&runtime);
+
+        let mut input = input_at(0.1, point);
+        input.events = vec![touch(1, TouchPhase::Started, point)];
+        runtime.frame(&mut app, input);
+        let mut input = input_at(0.2, point);
+        input.events = vec![touch(1, TouchPhase::Cancelled, point)];
+        runtime.frame(&mut app, input);
+
+        assert_eq!(app.clicks, 0);
+        assert!(!runtime.touch_active());
+    }
+
+    #[test]
+    fn two_fingers_report_a_pinch_and_do_not_click() {
+        let mut app = TouchApp::new();
+        let mut runtime = mounted(&mut app);
+        let center = button_center(&runtime);
+        let a = Point::new(center.x - 40.0, center.y);
+        let b = Point::new(center.x + 40.0, center.y);
+
+        let mut input = input_at(0.1, a);
+        input.events = vec![touch(1, TouchPhase::Started, a)];
+        runtime.frame(&mut app, input);
+        let mut input = input_at(0.12, a);
+        input.events = vec![touch(2, TouchPhase::Started, b)];
+        runtime.frame(&mut app, input);
+
+        let spread_a = Point::new(center.x - 70.0, center.y);
+        let spread_b = Point::new(center.x + 70.0, center.y);
+        let mut input = input_at(0.16, spread_a);
+        input.events = vec![
+            touch(1, TouchPhase::Moved, spread_a),
+            touch(2, TouchPhase::Moved, spread_b),
+        ];
+        runtime.frame(&mut app, input);
+
+        assert!(
+            app.pinch > 1.05,
+            "spreading two fingers must report magnification, got {}",
+            app.pinch
+        );
+        assert_eq!(app.clicks, 0, "a pinch must not click the control below");
+    }
+
+    #[test]
+    fn touch_input_does_not_leave_a_hover_target() {
+        let mut app = TouchApp::new();
+        let mut runtime = mounted(&mut app);
+        let point = button_center(&runtime);
+        let mut input = input_at(0.1, point);
+        input.events = vec![touch(1, TouchPhase::Started, point)];
+        runtime.frame(&mut app, input);
+        let mut input = input_at(0.2, point);
+        input.events = vec![touch(1, TouchPhase::Ended, point)];
+        runtime.frame(&mut app, input);
+
+        assert_eq!(
+            runtime.hovered(),
+            None,
+            "a lifted finger must not leave a control looking hovered"
+        );
+    }
+
+    #[test]
+    fn a_fling_keeps_scrolling_after_the_finger_lifts() {
+        let mut app = TouchApp::new();
+        let mut runtime = mounted(&mut app);
+        let start = Point::new(200.0, 260.0);
+
+        let mut input = input_at(0.1, start);
+        input.events = vec![touch(1, TouchPhase::Started, start)];
+        runtime.frame(&mut app, input);
+
+        // A fast upward flick: 30 px every 8 ms.
+        let mut y = start.y;
+        for step in 1..=5 {
+            y = start.y - step as f32 * 30.0;
+            let point = Point::new(start.x, y);
+            let mut input = input_at(0.1 + step as f64 * 0.008, point);
+            input.events = vec![touch(1, TouchPhase::Moved, point)];
+            runtime.frame(&mut app, input);
+        }
+        let release = Point::new(start.x, y);
+        let mut input = input_at(0.15, release);
+        input.events = vec![touch(1, TouchPhase::Ended, release)];
+        runtime.frame(&mut app, input);
+        let offset_at_release = app.scroll_offset.y;
+
+        let input = input_at(0.20, release);
+        runtime.frame(&mut app, input);
+
+        assert!(
+            app.scroll_offset.y > offset_at_release,
+            "momentum must continue scrolling after the release ({offset_at_release} -> {})",
+            app.scroll_offset.y
+        );
+    }
+
+    #[test]
+    fn a_scroll_drag_captures_its_container_and_ignores_nested_views() {
+        struct NestedScrollApp {
+            inner: Point,
+            outer: Point,
+        }
+
+        impl App for NestedScrollApp {
+            fn view(&mut self, ui: &mut Ui) {
+                let outer = ui.scroll(
+                    crate::ScrollView::vertical()
+                        .size(Length::Percent(100.0), Length::Px(300.0))
+                        .smooth(true),
+                    |ui| {
+                        ui.column(|ui| {
+                            // A fixed content height keeps the inner viewport
+                            // from being squeezed by flex shrink.
+                            ui.width_full().height(600.0);
+                            let inner = ui.scroll(
+                                crate::ScrollView::vertical()
+                                    .size(Length::Percent(100.0), Length::Px(120.0))
+                                    .smooth(true),
+                                |ui| {
+                                    ui.column(|ui| {
+                                        for row in 0..40 {
+                                            ui.label(format!("inner {row}"));
+                                        }
+                                    });
+                                },
+                            );
+                            self.inner = inner.scroll_offset();
+                        });
+                    },
+                );
+                self.outer = outer.scroll_offset();
+            }
+        }
+
+        let mut runtime = Runtime::new(texts(), Size::new(400.0, 300.0), Theme::default());
+        let mut app = NestedScrollApp {
+            inner: Point::ZERO,
+            outer: Point::ZERO,
+        };
+        runtime.frame(
+            &mut app,
+            input_state(Size::new(400.0, 300.0), 0.0, Point::ZERO),
+        );
+        let scrolls: Vec<_> = runtime
+            .cx
+            .tree
+            .iter()
+            .filter(|(_, node)| node.style.scroll_y)
+            .map(|(_, node)| (node.id, node.rect))
+            .collect();
+        assert_eq!(
+            scrolls.len(),
+            2,
+            "expected an outer and an inner scroll view"
+        );
+        let (inner_id, inner) = scrolls
+            .iter()
+            .min_by(|a, b| a.1.height().total_cmp(&b.1.height()))
+            .copied()
+            .expect("inner scroll view missing");
+        let inner_node = runtime.cx.tree.find(inner_id);
+        let start = inner.center();
+
+        let mut input = input_at(0.1, start);
+        input.events = vec![touch(1, TouchPhase::Started, start)];
+        runtime.frame(&mut app, input);
+        assert_eq!(
+            runtime
+                .cx
+                .touch
+                .pan_anchor
+                .and_then(|id| runtime.cx.tree.find(id)),
+            inner_node,
+            "the drag must capture the inner scroll view"
+        );
+
+        let mut point = start;
+        for step in 1..=8 {
+            // Drag upward, then keep going over the page behind the list.
+            point = Point::new(start.x + step as f32 * 8.0, start.y - step as f32 * 10.0);
+            let mut input = input_at(0.1 + step as f64 * 0.016, point);
+            input.events = vec![touch(1, TouchPhase::Moved, point)];
+            runtime.frame(&mut app, input);
+        }
+        let mut input = input_at(0.3, point);
+        input.events = vec![touch(1, TouchPhase::Ended, point)];
+        runtime.frame(&mut app, input);
+
+        assert!(
+            app.inner.y > 0.0,
+            "the captured inner list must scroll, offset {:?}",
+            app.inner
+        );
+        assert_eq!(
+            app.outer.y, 0.0,
+            "the page behind the captured list must not scroll"
+        );
     }
 }

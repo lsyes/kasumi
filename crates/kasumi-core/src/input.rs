@@ -49,6 +49,60 @@ pub enum Key {
     Other(String),
 }
 
+/// Phase of one finger on a touch surface.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TouchPhase {
+    /// The finger touched the surface. A new `id` starts here.
+    #[default]
+    Started,
+    /// The finger moved while still touching.
+    Moved,
+    /// The finger lifted.
+    Ended,
+    /// The platform stopped tracking the finger (focus loss, palm rejection,
+    /// a system gesture taking over). No tap or click may be produced.
+    Cancelled,
+}
+
+/// Which device last drove the pointer position.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PointerKind {
+    #[default]
+    Mouse,
+    Touch,
+    Pen,
+}
+
+/// A gesture recognized either by the runtime from raw touches or reported by
+/// the platform (macOS/iOS pinch, rotation and pan).
+///
+/// Gestures are informational: they never replace the pointer events the
+/// runtime synthesizes for widgets, so a control keeps working under a finger
+/// while an application also observes the gesture stream through
+/// `Ui::gestures`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GestureEvent {
+    /// A completed tap. `count` is 2 for a double tap and 3 for a triple tap
+    /// inside the double-tap window.
+    Tap { position: Point, count: u8 },
+    /// A finger stayed still for the long-press delay. The runtime also
+    /// reports it as a context click so context menus work under a finger.
+    LongPress { position: Point },
+    /// A drag that moved past the touch slop. `delta` is the movement since the
+    /// previous frame, not since the gesture began; `fingers` distinguishes a
+    /// one-finger drag from a two-finger pan.
+    Pan {
+        position: Point,
+        delta: Vec2,
+        fingers: u8,
+    },
+    /// Two fingers changed their distance. `scale` is the incremental
+    /// magnification relative to the previous frame, so `1.0` means no change.
+    Pinch { center: Point, scale: f32 },
+    /// Two fingers rotated. `delta` is the incremental angle in radians.
+    Rotate { center: Point, delta: f32 },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum InputEvent {
     PointerMoved(Point),
@@ -61,6 +115,12 @@ pub enum InputEvent {
         button: MouseButton,
     },
     PointerLeft,
+    /// Cancels the pointer interaction without activating anything.
+    ///
+    /// Touch uses this when a press turns into a scroll or a multi-touch
+    /// gesture, and backends use it when the system takes the pointer away.
+    /// Unlike `PointerUp`, no `released` or `clicked` is reported.
+    PointerCancel,
     /// A wheel/touchpad scroll. `line_delta` distinguishes a discrete wheel
     /// notch from an already-smooth pixel delta; `delta` is the equivalent
     /// movement in logical pixels.
@@ -99,6 +159,19 @@ pub enum InputEvent {
     },
     ModifiersChanged(Modifiers),
     FocusChanged(bool),
+    /// One finger touched, moved, lifted or was cancelled. The runtime assigns
+    /// no widget semantics to raw touches; it recognizes taps, drags and
+    /// multi-touch gestures and feeds the existing pointer path so every
+    /// widget works unchanged.
+    Touch {
+        id: u64,
+        phase: TouchPhase,
+        position: Point,
+        /// Contact pressure when the platform reports it.
+        force: Option<f32>,
+    },
+    /// A gesture reported by the platform rather than recognized from touches.
+    Gesture(GestureEvent),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -109,6 +182,9 @@ pub struct InputState {
     pub scale_factor: f32,
     pub pointer: Point,
     pub pointer_inside: bool,
+    /// Device that produced the current `pointer` position. Touch input never
+    /// hovers, so backends and widgets use this to tell a finger from a mouse.
+    pub pointer_kind: PointerKind,
     pub modifiers: Modifiers,
     pub events: Vec<InputEvent>,
 }
@@ -121,6 +197,7 @@ impl Default for InputState {
             scale_factor: 1.0,
             pointer: Point::ZERO,
             pointer_inside: true,
+            pointer_kind: PointerKind::Mouse,
             modifiers: Modifiers::default(),
             events: Vec::new(),
         }

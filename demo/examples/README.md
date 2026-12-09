@@ -62,6 +62,7 @@ are meant to be copied: delete everything except the block you need.
 | [`media.rs`](media.rs) | `Image` and `ImageFit`, resvg `Svg`, `QrCode`, CommonMark `Markdown`. |
 | [`animation.rs`](animation.rs) | `animate`, `animate_with`, springs and easing curves, `ui.transition` presence, opacity/scale/translate. |
 | [`input.rs`](input.rs) | `ui.input()`, `key_pressed`, `key_modifiers`, every `Response` flag, event-driven frames. |
+| [`touch.rs`](touch.rs) | Taps, near-miss touch targets, drag-versus-click, fling momentum, long press, pinch-to-zoom and `Ui::gestures`. |
 
 ## Platform and async
 

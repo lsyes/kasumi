@@ -61,11 +61,43 @@ eviction; `Runtime::set_state_ttl_frames` changes the window. An evicted handle
 re-runs its initializer on the next access.
 
 Widgets return `Response`, which reports `hovered`, `pressed`, `clicked`,
-`released`, `dragged`, `context_clicked`, `focused`, `changed` and the current
-scroll offset. Hover and click resolution uses the previous frame's
-rectangles, as described above. Tab order is the depth-first order of
-focusable nodes in the current tree. Enter and Space activate focused buttons,
-checkboxes, radios and combo boxes.
+`released`, `dragged`, `context_clicked`, `focused`, `changed`, `touched`,
+`multi_tap` and the current scroll offset. Hover and click resolution uses the
+previous frame's rectangles, as described above. Tab order is the depth-first
+order of focusable nodes in the current tree. Enter and Space activate focused
+buttons, checkboxes, radios and combo boxes.
+
+### Touch
+
+Touch is a first-class input path, not a separate widget API. The backend
+forwards raw `InputEvent::Touch { id, phase, position, force }` samples and the
+runtime's `touch` module recognizes them:
+
+| Finger behavior | Runtime result |
+|---|---|
+| down, no movement, up | synthesized `PointerDown`/`PointerUp` in the same frame, so the control clicks |
+| down near a small control | `Tree::hit_test_touch` inflates targets below 44 dp by at most 10 dp per side, clipped by the nearest clipping ancestor |
+| movement past 8 dp slop | tap cancelled via `InputEvent::PointerCancel`, then direct scroll of the captured container |
+| release with speed | fling momentum with exponential decay until the speed reaches 40 px/s |
+| rest for 500 ms | `GestureEvent::LongPress` plus a context click, so context menus open |
+| two fingers | `Pinch` / `Rotate` / pan gestures; no click and no fling |
+
+Press handling is deferred for touch: a `PointerDown` is delivered immediately
+so a control lights up under the finger, but the pointer press is cancelled
+(`PointerCancel`, which reports no `released` or `clicked`) as soon as the drag
+slop is crossed. Text inputs defer caret placement until the finger lifts, so a
+scroll that starts inside a field does not leave a stray selection. Widgets
+that own a drag (`Sense::DRAG` on sliders and splitter handles) keep it;
+everything else scrolls the nearest scroll view.
+
+Touch never hovers. `InputState::pointer_kind` reports `PointerKind::Touch`,
+the runtime clears the hover target, and the backend hides the hardware cursor
+for as long as the finger last drove the pointer. `Ui::gestures()` exposes the
+frame's gestures to the application, and the backend also translates
+platform-reported pinch, rotation, double tap and pan events so macOS/iOS
+trackpad gestures arrive through the same list. Windows, X11 and Wayland
+deliver raw touches through winit; on X11 the backend also drops the pointer
+events XInput2 emulates for a touch, so one tap cannot click twice.
 
 The text field keeps caret, selection and undo state on its retained node while
 the text itself remains a `State<String>`. It supports Shift+arrows,
@@ -272,13 +304,22 @@ generation checks, reconcile and hit testing, flex/grid/stack layout,
 clean-frame behavior, text shaping, pixel tracking and caching, hover/press/drag
 semantics, context overlays, smooth scrolling, text selection/clipboard/undo,
 keyboard focus, cards, dialogs, window requests, Material color/type/motion
-tokens and animation scheduling. Backend tests validate that the WGSL
-scene shader parses with the exact wgpu/Naga version in the lockfile.
+tokens and animation scheduling. Touch coverage drives `InputState` event
+sequences through the runtime: tap-to-click, fingertip near misses, drag versus
+click, nested scroll capture, double tap, long press, cancellation, pinch, fling
+momentum and hover suppression after a finger lifts. Backend tests validate that
+the WGSL scene shader parses with the exact wgpu/Naga version in the lockfile.
 
 ### Known limitations
 
 - Hit testing uses the previous frame's layout. A control that changes size or
   appears under the pointer can be hit one frame late.
+- Touch gesture recognition is single-window and does not track palm rejection
+  or stylus pressure beyond exposing `force`. Rotate has no built-in consumer;
+  applications read it from `Ui::gestures()`. Platform gesture synthesis
+  (macOS/iOS trackpads) is forwarded but the runtime's own recognition only
+  handles raw touches, so a device that reports gestures *instead of* touches
+  gets gestures without a synthetic pointer.
 - `ListView` and `Ui::virtual_scroll` use fixed row heights. `List::virtualize(true)`
   supports its 56/72/88 dp rows via prefix-offset search. Custom variable-height
   data outside `List` needs an application-managed `Ui::virtual_scroll` offset table.

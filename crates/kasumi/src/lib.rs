@@ -7,6 +7,7 @@ pub mod dynamic_color;
 mod response;
 pub mod runtime;
 mod theme;
+mod touch;
 mod transition;
 pub mod tray;
 mod ui;
@@ -41,7 +42,7 @@ pub use widgets::{
 pub use window::{WindowAction, WindowInfo, WindowRequest};
 
 pub use kasumi_core as core;
-pub use kasumi_core::WindowKey;
+pub use kasumi_core::{GestureEvent, PointerKind, TouchPhase, WindowKey};
 pub use kasumi_state::{Resource, ResourceError, ResourceStatus, State};
 
 /// Common imports for applications.
@@ -61,8 +62,9 @@ pub mod prelude {
     };
     pub use crate::{ContrastLevel, DynamicColorConfig, DynamicScheme, SchemeVariant};
     pub use kasumi_core::{
-        Align, Color, Corners, CursorIcon, Edges, FontFamily, FontWeight, GridTrack, Id, ImageData,
-        ImageFit, Inset, Justify, Length, Size, TextAlign, TextSpan, TextWrap,
+        Align, Color, Corners, CursorIcon, Edges, FontFamily, FontWeight, GestureEvent, GridTrack,
+        Id, ImageData, ImageFit, Inset, Justify, Length, PointerKind, Size, TextAlign, TextSpan,
+        TextWrap, TouchPhase,
     };
     pub use kasumi_tree::{
         Animated, AnimationState, Easing, LerpValue, Motion, MotionSpec, Spring,

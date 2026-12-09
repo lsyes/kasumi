@@ -221,6 +221,30 @@ impl<'a> Ui<'a> {
         &self.cx.input
     }
 
+    /// Gestures recognized during this frame.
+    ///
+    /// The list contains taps, long presses, single-finger pans and the
+    /// two-finger pinch / rotate pairs the runtime derived from raw touches,
+    /// plus any gesture the platform reported directly. Widgets keep working
+    /// under a finger without reading this; applications use it for pinch to
+    /// zoom, long-press menus or double-tap actions.
+    ///
+    /// ```ignore
+    /// for gesture in ui.gestures() {
+    ///     if let GestureEvent::Pinch { scale, .. } = gesture {
+    ///         zoom.update(|value| *value = (*value * scale).clamp(0.25, 4.0));
+    ///     }
+    /// }
+    /// ```
+    pub fn gestures(&self) -> &[kasumi_core::GestureEvent] {
+        &self.cx.gestures
+    }
+
+    /// True while a finger is down or touch momentum is still scrolling.
+    pub fn touch_active(&self) -> bool {
+        self.cx.touch.is_active()
+    }
+
     pub fn texts(&self) -> &TextEngine {
         &self.cx.texts
     }
