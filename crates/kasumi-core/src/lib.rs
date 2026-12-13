@@ -22,7 +22,8 @@ pub use geometry::{Corners, Edges, Point, Rect, Size, Vec2};
 pub use id::{Id, child_id, hash_str, keyed_id, mix, resource_id, state_id};
 pub use image::{ImageData, ImageFit};
 pub use input::{
-    GestureEvent, InputEvent, InputState, Key, Modifiers, MouseButton, PointerKind, TouchPhase,
+    DragDropEvent, GestureEvent, InputEvent, InputState, Key, Modifiers, MouseButton, PointerKind,
+    TouchPhase,
 };
 pub use style::{
     Align, CursorIcon, FlexDirection, GridTrack, Inset, Justify, LayoutMode, Length, Position,

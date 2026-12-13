@@ -146,6 +146,9 @@ impl Runtime {
                 last_click: None,
                 touch: crate::touch::TouchState::default(),
                 gestures: Vec::new(),
+                drag_drop_events: Vec::new(),
+                drag_hover_paths: Vec::new(),
+                drag_over: false,
                 multi_tap: None,
                 transitions: crate::transition::TransitionStore::default(),
             },
@@ -536,6 +539,7 @@ impl Runtime {
     fn process_input(&mut self, app: &mut dyn App) {
         let events = self.cx.input.take_events();
         self.cx.gestures.clear();
+        self.cx.drag_drop_events.clear();
         for event in events {
             match event {
                 InputEvent::PointerMoved(position) => {
@@ -691,9 +695,35 @@ impl Runtime {
                 InputEvent::Gesture(gesture) => {
                     self.announce_gesture(gesture);
                 }
+                InputEvent::DragDrop(event) => {
+                    self.announce_drag_drop(event);
+                }
             }
         }
         self.cx.input.events.clear();
+    }
+
+    /// Records one drag-and-drop step for `Ui::drag_drop_events`.
+    ///
+    /// The runtime keeps only "what happened this frame" as current state: the
+    /// hovering paths and whether a drag is over the window. Applications
+    /// that track a drag session read the event list, which is cleared per
+    /// frame, while widgets that only want a drop target use the state.
+    fn announce_drag_drop(&mut self, event: kasumi_core::DragDropEvent) {
+        match &event {
+            kasumi_core::DragDropEvent::Enter { paths, .. }
+            | kasumi_core::DragDropEvent::Over { paths, .. } => {
+                self.cx.drag_hover_paths = paths.clone();
+            }
+            kasumi_core::DragDropEvent::Drop { .. } | kasumi_core::DragDropEvent::Leave => {
+                self.cx.drag_hover_paths.clear();
+            }
+            kasumi_core::DragDropEvent::DroppedText { .. } => {}
+        }
+        let finished = event.is_finished();
+        self.cx.drag_drop_events.push(event);
+        self.cx.drag_over = !finished;
+        self.cx.repaint = true;
     }
 
     /// Announces a gesture to the application through `Ui::gestures`.
@@ -6593,5 +6623,56 @@ mod touch_tests {
             app.outer.y, 0.0,
             "the page behind the captured list must not scroll"
         );
+    }
+    #[test]
+    fn drag_drop_steps_are_visible_for_one_frame() {
+        struct DropApp {
+            events: Vec<kasumi_core::DragDropEvent>,
+            hover_paths: usize,
+            drag_over: bool,
+        }
+
+        impl App for DropApp {
+            fn view(&mut self, ui: &mut Ui) {
+                self.events = ui.drag_drop_events().to_vec();
+                self.hover_paths = ui.drag_hover_paths().len();
+                self.drag_over = ui.drag_over();
+            }
+        }
+
+        let mut runtime = Runtime::new(texts(), Size::new(400.0, 300.0), Theme::default());
+        let mut app = DropApp {
+            events: Vec::new(),
+            hover_paths: 0,
+            drag_over: false,
+        };
+        let mut input = input_state(Size::new(400.0, 300.0), 0.0, Point::new(10.0, 10.0));
+        runtime.frame(&mut app, input.clone());
+        assert!(app.events.is_empty());
+
+        let path = std::path::PathBuf::from("report.pdf");
+        input.time = 0.1;
+        input.events = vec![InputEvent::DragDrop(kasumi_core::DragDropEvent::Enter {
+            paths: vec![path.clone()],
+            position: Point::new(10.0, 10.0),
+        })];
+        runtime.frame(&mut app, input.clone());
+        assert_eq!(app.events.len(), 1);
+        assert!(app.drag_over);
+        assert_eq!(app.hover_paths, 1);
+
+        input.time = 0.2;
+        input.events = vec![InputEvent::DragDrop(kasumi_core::DragDropEvent::Drop {
+            paths: vec![path.clone()],
+            position: Point::new(10.0, 10.0),
+        })];
+        runtime.frame(&mut app, input.clone());
+        assert_eq!(app.events.len(), 1, "events last exactly one frame");
+        assert!(matches!(
+            app.events[0],
+            kasumi_core::DragDropEvent::Drop { .. }
+        ));
+        assert!(!app.drag_over);
+        assert_eq!(app.hover_paths, 0);
     }
 }

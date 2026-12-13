@@ -75,6 +75,12 @@ pub(crate) struct Cx {
     pub touch: TouchState,
     /// Gestures recognized during this frame, visible to `Ui::gestures`.
     pub gestures: Vec<GestureEvent>,
+    /// File drag-and-drop steps delivered for this frame.
+    pub drag_drop_events: Vec<kasumi_core::DragDropEvent>,
+    /// Paths currently hovering over the window, if a drag is in progress.
+    pub drag_hover_paths: Vec<std::path::PathBuf>,
+    /// True while a platform drag is over the window.
+    pub drag_over: bool,
     /// Last completed multi-tap this frame: target and tap count.
     pub multi_tap: Option<(Id, u8)>,
     pub(crate) transitions: crate::transition::TransitionStore,

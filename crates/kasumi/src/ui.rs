@@ -245,6 +245,40 @@ impl<'a> Ui<'a> {
         self.cx.touch.is_active()
     }
 
+    /// File drag-and-drop steps delivered during this frame.
+    ///
+    /// Backends translate their platform drag protocols into
+    /// [`kasumi_core::DragDropEvent`]; the runtime clears the list when the
+    /// next frame starts, so a frame sees each step exactly once. The common
+    /// shape is "accept the drop and open the first path":
+    ///
+    /// ```ignore
+    /// for event in ui.drag_drop_events() {
+    ///     if let DragDropEvent::Drop { paths, .. } = event {
+    ///         if let Some(path) = paths.first() {
+    ///             open_document(path.clone());
+    ///         }
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// Use [`Ui::drag_over`] and [`Ui::drag_hover_paths`] to paint a drop
+    /// target while the files are still hovering.
+    pub fn drag_drop_events(&self) -> &[kasumi_core::DragDropEvent] {
+        &self.cx.drag_drop_events
+    }
+
+    /// True while a platform drag hovers files over this window.
+    pub fn drag_over(&self) -> bool {
+        self.cx.drag_over
+    }
+
+    /// Paths currently hovering over this window, empty when nothing is
+    /// hovering.
+    pub fn drag_hover_paths(&self) -> &[std::path::PathBuf] {
+        &self.cx.drag_hover_paths
+    }
+
     pub fn texts(&self) -> &TextEngine {
         &self.cx.texts
     }

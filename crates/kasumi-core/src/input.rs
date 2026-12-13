@@ -103,6 +103,56 @@ pub enum GestureEvent {
     Rotate { center: Point, delta: f32 },
 }
 
+/// One step of a platform file drag-and-drop session.
+///
+/// Backends translate their native drag protocols (Windows `WM_DROPFILES`,
+/// X11/Wayland `text/uri-list`, macOS dragging destinations) into this enum.
+/// Paths are file system paths; a platform that drops something that is not a
+/// file (a URL, a virtual file) either skips the drag or reports it with
+/// [`DragDropEvent::DroppedText`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum DragDropEvent {
+    /// A drag entered the window, or the set of hovered files changed.
+    Enter {
+        paths: Vec<std::path::PathBuf>,
+        position: Point,
+    },
+    /// The pointer moved while files are hovering. Not every platform reports
+    /// intermediate positions, so this is informational.
+    Over {
+        paths: Vec<std::path::PathBuf>,
+        position: Point,
+    },
+    /// The drag left the window or was cancelled by the source.
+    Leave,
+    /// Files were dropped at `position` inside the window.
+    Drop {
+        paths: Vec<std::path::PathBuf>,
+        position: Point,
+    },
+    /// The source dropped plain text instead of files. Only emitted when the
+    /// platform distinguishes the two; a normal text paste uses
+    /// [`InputEvent::Paste`].
+    DroppedText { text: String, position: Point },
+}
+
+impl DragDropEvent {
+    /// The hovered or dropped paths, if this step carries any.
+    pub fn paths(&self) -> &[std::path::PathBuf] {
+        match self {
+            Self::Enter { paths, .. } | Self::Over { paths, .. } | Self::Drop { paths, .. } => {
+                paths
+            }
+            Self::Leave | Self::DroppedText { .. } => &[],
+        }
+    }
+
+    /// True when the drag session ended (dropped, left or cancelled).
+    pub fn is_finished(&self) -> bool {
+        matches!(self, Self::Drop { .. } | Self::Leave)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum InputEvent {
     PointerMoved(Point),
@@ -172,6 +222,8 @@ pub enum InputEvent {
     },
     /// A gesture reported by the platform rather than recognized from touches.
     Gesture(GestureEvent),
+    /// One step of a file drag-and-drop session.
+    DragDrop(DragDropEvent),
 }
 
 #[derive(Debug, Clone, PartialEq)]

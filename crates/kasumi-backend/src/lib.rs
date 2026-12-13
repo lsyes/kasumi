@@ -20,8 +20,8 @@ use kasumi::{
     WindowRequest,
 };
 use kasumi_core::{
-    CursorIcon, GestureEvent, InputEvent, InputState, Key, Modifiers, MouseButton, Point,
-    PointerKind, Size, TouchPhase, Vec2,
+    CursorIcon, DragDropEvent, GestureEvent, InputEvent, InputState, Key, Modifiers, MouseButton,
+    Point, PointerKind, Size, TouchPhase, Vec2,
 };
 use kasumi_paint::TextEngine;
 use winit::application::ApplicationHandler;
@@ -297,6 +297,8 @@ struct WindowState {
     next_frame_at: Option<Instant>,
     occluded: bool,
     accepts_ime: bool,
+    /// Files reported by the platform drag session that has not ended yet.
+    drag_paths: Vec<std::path::PathBuf>,
 }
 
 impl WindowState {
@@ -499,6 +501,7 @@ impl<A: App> BackendApp<A> {
             next_frame_at: None,
             occluded: false,
             accepts_ime: false,
+            drag_paths: Vec::new(),
         };
         state.request_redraw();
         self.windows.insert(window_id, state);
@@ -828,6 +831,15 @@ impl<A: App> BackendApp<A> {
                 state.pointer = point;
                 state.pointer_inside = true;
                 state.pointer_kind = PointerKind::Mouse;
+                // While files hover over the window the platform owns the drag
+                // session; report the pointer so a drop indicator can follow it.
+                if !state.drag_paths.is_empty() {
+                    state.push(InputEvent::DragDrop(DragDropEvent::Over {
+                        paths: state.drag_paths.clone(),
+                        position: point,
+                    }));
+                    state.request_redraw();
+                }
                 // A pointer move that stays inside the same hover target
                 // changes nothing on screen. Skipping the frame here keeps
                 // idle UI genuinely idle even when the compositor delivers a
@@ -1013,6 +1025,40 @@ impl<A: App> BackendApp<A> {
                 if !focused {
                     state.pointer_inside = false;
                 }
+                state.request_redraw();
+            }
+            WindowEvent::HoveredFile(path) => {
+                if state.drag_paths.is_empty() {
+                    state.drag_paths.push(path);
+                    state.push(InputEvent::DragDrop(DragDropEvent::Enter {
+                        paths: state.drag_paths.clone(),
+                        position: state.pointer,
+                    }));
+                } else {
+                    state.drag_paths.push(path);
+                    state.push(InputEvent::DragDrop(DragDropEvent::Over {
+                        paths: state.drag_paths.clone(),
+                        position: state.pointer,
+                    }));
+                }
+                state.request_redraw();
+            }
+            WindowEvent::HoveredFileCancelled => {
+                if !state.drag_paths.is_empty() {
+                    state.drag_paths.clear();
+                    state.push(InputEvent::DragDrop(DragDropEvent::Leave));
+                    state.request_redraw();
+                }
+            }
+            WindowEvent::DroppedFile(path) => {
+                // A drop does not necessarily follow a hover on every platform;
+                // collect the paths reported for this session either way.
+                state.drag_paths.push(path);
+                let paths = std::mem::take(&mut state.drag_paths);
+                state.push(InputEvent::DragDrop(DragDropEvent::Drop {
+                    paths,
+                    position: state.pointer,
+                }));
                 state.request_redraw();
             }
             WindowEvent::RedrawRequested => {
